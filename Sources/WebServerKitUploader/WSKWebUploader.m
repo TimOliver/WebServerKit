@@ -80,7 +80,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable WSKResponse *)_rejectIfCrossOrigin:(WSKRequest *)request;
 - (nullable NSString *)_resolvedPathForRelativePath:(NSString *)relativePath hidden:(BOOL *)outHidden;
 - (WSKResponse *)_resumableUpload:(WSKRequest *)request;
-- (nullable NSString *)_resumableDestination:(NSDictionary<NSString *, NSString *> *)metadata uploadRoot:(NSString *)uploadRoot errorResponse:(WSKResponse *_Nullable *_Nonnull)response;
+- (nullable WSKResponse *)_validateResumableUpload:(NSDictionary<NSString *, NSString *> *)metadata uploadRoot:(NSString *)uploadRoot completed:(BOOL)completed destination:(NSString *_Nullable *_Nullable)resultPath;
 - (nullable WSKResponse *)_publishResumableFile:(NSString *)temporaryPath metadata:(NSDictionary<NSString *, NSString *> *)metadata uploadRoot:(NSString *)uploadRoot journal:(WSKResumableUploadJournalBlock)journal publishedPath:(NSString *_Nullable *_Nonnull)resultPath;
 - (void)_didPublishUploadedFileAtPath:(NSString *)path;
 @end
@@ -88,6 +88,9 @@ NS_ASSUME_NONNULL_BEGIN
 NS_ASSUME_NONNULL_END
 
 @interface WSKWebUploader () <NSFilePresenter>
+#if TARGET_OS_IPHONE
+@property (atomic, copy) NSString *deviceName;
+#endif
 @end
 
 // Render `string` as a complete JavaScript string literal, quotes included.
@@ -178,6 +181,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
     NSString *_resolvedUploadDirectory;
     NSMutableArray<WSKWebUploaderSSEChannel *> *_sseChannels;  // One per connected /events client. Accessed only on _sseQueue.
     dispatch_queue_t _sseQueue;
+    BOOL _listenerRunning;           // Serialized with the SSE toggle under @synchronized(self).
     BOOL _sseAcceptingChannels;      // Owned by _sseQueue. YES only between -start and -stop, while SSE is enabled.
     NSDate *_lastSSERefusalLogDate;  // Owned by _sseQueue. Rate-limits the "at capacity" warning.
     dispatch_source_t _heartbeatTimer;
@@ -256,9 +260,18 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
         _filePresenterQueue = [[NSOperationQueue alloc] init];
         _filePresenterQueue.maxConcurrentOperationCount = 1;
         [self _createHeartbeatTimer];
-        // The NSFilePresenter is registered on -start and removed on -stop (see
-        // -_updateFilePresenterRegistration) so we only participate in system file
-        // coordination while actually serving, not for the object's whole lifetime.
+#if TARGET_OS_IPHONE
+        // Never wait on UIKit from an HTTP worker. Queue this before a
+        // background caller can start the listener on the main thread.
+        if (NSThread.isMainThread) {
+            self.deviceName = UIDevice.currentDevice.name;
+        } else {
+            __weak WSKWebUploader *const weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.deviceName = UIDevice.currentDevice.name;
+            });
+        }
+#endif
         WSKWebUploader *const __unsafe_unretained server = self;
 
         // Resource files. cacheAge:0 sends "Cache-Control: no-cache" so browsers
@@ -299,7 +312,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
         // Web page
         WSKProcessBlock const servePage = ^WSKResponse *(WSKRequest *request) {
 #if TARGET_OS_IPHONE
-            NSString *const device = [[UIDevice currentDevice] name];
+            NSString *const device = server.deviceName;
 #else
             NSString *const device = [[NSHost currentHost] localizedName];
 #endif
@@ -433,11 +446,11 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
         // Session HEAD requests are normally mapped to GET by the core. Preserve
         // that option for the rest of the uploader; the store checks isVirtualHEAD.
         [self
-            addHandlerWithMatchBlock:^WSKRequest *(NSString *method, NSURL *URL, NSDictionary<NSString *, NSString *> *headers, NSString *path, NSDictionary<NSString *, NSString *> *query) {
-                if (![path isEqualToString:@"/uploads"] && ![path hasPrefix:@"/uploads/"]) {
+            addHandlerWithMatchBlock:^WSKRequest *(NSString *method, NSURL *URL, NSDictionary<NSString *, NSString *> *headers, NSString *requestPath, NSDictionary<NSString *, NSString *> *query) {
+                if (![requestPath isEqualToString:@"/uploads"] && ![requestPath hasPrefix:@"/uploads/"]) {
                     return nil;
                 }
-                return [[WSKResumableFileRequest alloc] initWithMethod:method url:URL headers:headers path:path query:query];
+                return [[WSKResumableFileRequest alloc] initWithMethod:method url:URL headers:headers path:requestPath query:query];
             }
             processBlock:^WSKResponse *(WSKRequest *request) {
                 return [server _resumableUpload:request];
@@ -626,27 +639,8 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
     // Deliberately left suspended (the state a new dispatch source starts in). The
     // heartbeat only has work to do between -start and -stop; resuming it here would wake
     // the process every 15 seconds for the whole lifetime of an uploader that is merely
-    // alive. -_updateHeartbeatTimerState arms and disarms it.
+    // alive. -_updateLiveUpdates arms and disarms it.
     _heartbeatSuspended = YES;
-}
-
-// dispatch_suspend/dispatch_resume are counted and must balance, so the flag that tracks
-// them is owned by _sseQueue — the timer's own queue — and only ever changed there.
-- (void)_updateHeartbeatTimerState {
-    BOOL const suspend = !(self.isRunning && _serverSentEventsEnabled);
-    dispatch_async(_sseQueue, ^{
-        if (self->_heartbeatSuspended == suspend) {
-            return;
-        }
-
-        self->_heartbeatSuspended = suspend;
-
-        if (suspend) {
-            dispatch_suspend(self->_heartbeatTimer);
-        } else {
-            dispatch_resume(self->_heartbeatTimer);
-        }
-    });
 }
 
 // The NSFilePresenter registration participates in system-wide file coordination,
@@ -669,42 +663,49 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
     }
 }
 
-// The file presenter should be registered only while the server is actually
-// running AND SSE is enabled. Centralised here and driven from -start/-stop and
-// the SSE toggle. Idempotent (the register/unregister helpers are guarded).
-- (void)_updateFilePresenterRegistration {
-    if (self.isRunning && _serverSentEventsEnabled) {
+// Called under @synchronized(self) on a listener transition or SSE toggle.
+// Never query -isRunning here: the listener already owns the server state queue.
+- (void)_updateLiveUpdates {
+    BOOL const enabled = _listenerRunning && _serverSentEventsEnabled;
+    if (enabled) {
         [self _registerFilePresenter];
     } else {
         [self _unregisterFilePresenter];
     }
+    dispatch_async(_sseQueue, ^{
+        // Admission, draining and timer changes have a single ordering. Closing
+        // wakes parked readers so a stopped listener doesn't retain connections.
+        self->_sseAcceptingChannels = enabled;
+        if (!enabled) {
+            for (WSKWebUploaderSSEChannel *channel in self->_sseChannels) {
+                [channel close];
+            }
+            [self->_sseChannels removeAllObjects];
+        }
+        if (self->_heartbeatSuspended == enabled) {
+            self->_heartbeatSuspended = !enabled;
+            if (enabled) {
+                dispatch_resume(self->_heartbeatTimer);
+            } else {
+                dispatch_suspend(self->_heartbeatTimer);
+            }
+        }
+    });
+}
+
+- (BOOL)serverSentEventsEnabled {
+    @synchronized(self) {
+        return _serverSentEventsEnabled;
+    }
 }
 
 - (void)setServerSentEventsEnabled:(BOOL)enabled {
-    if (_serverSentEventsEnabled == enabled) {
-        return;
-    }
-    _serverSentEventsEnabled = enabled;
-    [self _updateFilePresenterRegistration];
-    [self _updateHeartbeatTimerState];
-    if (enabled) {
-        BOOL const running = self.isRunning;
-        dispatch_async(_sseQueue, ^{
-            self->_sseAcceptingChannels = running;
-        });
-        return;
-    }
-    dispatch_async(_sseQueue, ^{
-        // Stop accepting first: a registration landing after the drain below would add a
-        // channel nothing services or reaps any more, stranding its connection.
-        self->_sseAcceptingChannels = NO;
-        // Close before dropping: an unclosed channel with a parked reader
-        // strands its connection forever (and leaks it via a retain cycle).
-        for (WSKWebUploaderSSEChannel *channel in self->_sseChannels) {
-            [channel close];
+    @synchronized(self) {
+        if (_serverSentEventsEnabled != enabled) {
+            _serverSentEventsEnabled = enabled;
+            [self _updateLiveUpdates];
         }
-        [self->_sseChannels removeAllObjects];
-    });
+    }
 }
 
 - (BOOL)startWithOptions:(NSDictionary<NSString *, id> *)options error:(NSError **)error {
@@ -714,27 +715,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
         }
         return NO;
     }
-    // Arm SSE registration before the listening socket goes live, so a "/events" request
-    // accepted immediately after start is not refused by the disarmed state -stop left behind.
-    BOOL const enabled = _serverSentEventsEnabled;
-    dispatch_async(_sseQueue, ^{
-        self->_sseAcceptingChannels = enabled;
-    });
-    BOOL const started = [super startWithOptions:options error:error];
-    if (!started) {
-        // -stop is not called after a failed start, so disarm what was armed above:
-        // otherwise the registry keeps accepting channels that nothing ever services or
-        // reaps (there is no heartbeat and no listening socket), stranding any connection
-        // a later start hands it.
-        dispatch_async(_sseQueue, ^{
-            self->_sseAcceptingChannels = NO;
-        });
-        return NO;
-    }
-    [self _updateFilePresenterRegistration];
-    [self _updateHeartbeatTimerState];
-    [self _startResumableCleanup];
-    return YES;
+    return [super startWithOptions:options error:error];
 }
 
 // Resolve the current root for each store selection. A retargeted share gets a
@@ -772,7 +753,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
         return nil;
     }
     @synchronized(_resumableStoreLock) {
-        if (_resumableStoreRootDevice != rootInfo.st_dev || _resumableStoreRootInode != rootInfo.st_ino || ![_resumableStoreDirectory isEqualToString:directory] || ![_resumableStoreRoot isEqualToString:root] || _resumableStoreTimeout != _resumableUploadTimeout) {
+        if (_resumableStoreRootDevice != rootInfo.st_dev || _resumableStoreRootInode != rootInfo.st_ino || ![_resumableStoreDirectory isEqualToString:directory] || ![_resumableStoreRoot isEqualToString:root] || islessgreater(_resumableStoreTimeout, _resumableUploadTimeout)) {
             _resumableStore = nil;
         }
         if (!_resumableStore && (create || [[NSFileManager defaultManager] fileExistsAtPath:directory])) {
@@ -813,36 +794,22 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
     }
 }
 
-- (void)stop {
-    [super stop];
-    @synchronized(_resumableStoreLock) {
-        if (_resumableCleanupTimer) {
-            dispatch_source_cancel(_resumableCleanupTimer);
-            _resumableCleanupTimer = nil;
+- (void)listenerRunningDidChange:(BOOL)running {
+    [super listenerRunningDidChange:running];
+    @synchronized(self) {
+        _listenerRunning = running;
+        [self _updateLiveUpdates];
+    }
+    if (running) {
+        [self _startResumableCleanup];
+    } else {
+        @synchronized(_resumableStoreLock) {
+            if (_resumableCleanupTimer) {
+                dispatch_source_cancel(_resumableCleanupTimer);
+                _resumableCleanupTimer = nil;
+            }
         }
     }
-    // No longer serving: stop observing the file system and actively end any
-    // lingering SSE connections. Each channel must be closed (not just dropped):
-    // closing completes the parked reader with end-of-stream so the connection
-    // finishes its response and releases its socket, whereas merely emptying the
-    // array would strand the connection parked forever, leaking the socket, the
-    // connection, and the server through a retain cycle.
-    [self _updateFilePresenterRegistration];
-    dispatch_async(_sseQueue, ^{
-        // Disarm before draining. A "/events" registration already in flight would
-        // otherwise land in the emptied registry, where nothing ever closes or reaps it
-        // (the heartbeat is stopped too) — the connection stays parked forever, and
-        // _activeConnections never returns to zero.
-        self->_sseAcceptingChannels = NO;
-        for (WSKWebUploaderSSEChannel *channel in self->_sseChannels) {
-            [channel close];
-        }
-        [self->_sseChannels removeAllObjects];
-    });
-    // Queued after the drain, so the last tick cannot race it: with no channels left the
-    // heartbeat has nothing to keep alive, and an armed timer would go on waking the
-    // process every 15 seconds for as long as the stopped uploader is retained.
-    [self _updateHeartbeatTimerState];
 }
 
 #pragma mark - NSFilePresenter
@@ -872,7 +839,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
 }
 
 - (void)presentedSubitemDidChangeAtURL:(NSURL *)url {
-    if (!_serverSentEventsEnabled) {
+    if (!self.serverSentEventsEnabled) {
         return;
     }
 
@@ -952,7 +919,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
 // reader shortly after each delivery, so a channel that has no parked reader AND
 // still holds buffered data we handed it earlier is treated as gone.
 - (void)_sendHeartbeat {
-    if (!_serverSentEventsEnabled) {
+    if (!self.serverSentEventsEnabled) {
         return;
     }
     NSMutableArray<WSKWebUploaderSSEChannel *> *const live = [NSMutableArray arrayWithCapacity:_sseChannels.count];
@@ -984,7 +951,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
 }
 
 - (void)_broadcastSSEEvent:(NSString *)eventType data:(NSDictionary *)data {
-    if (!_serverSentEventsEnabled) {
+    if (!self.serverSentEventsEnabled) {
         return;
     }
     NSError *error = nil;
@@ -1143,26 +1110,35 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
     return WSKPathsNameTheSameFile(path1, path2);
 }
 
-- (NSString *)_uniquePathForPath:(NSString *)path {
-    // A dangling symlink still occupies its name. -fileExistsAtPath: follows the final link
-    // and mistakes it for a free destination, so /upload and /move then attempt to publish
-    // onto the link and report 500 instead of choosing their documented unique sibling.
-    if (WSKNamedEntryExistsAtPath(path, NULL)) {
-        NSString *const directory = [path stringByDeletingLastPathComponent];
-        NSString *const file = [path lastPathComponent];
-        NSString *const base = [file stringByDeletingPathExtension];
-        NSString *const extension = [file pathExtension];
-        int retries = 0;
-        do {
-            if (extension.length) {
-                path = [directory stringByAppendingPathComponent:(NSString *)[[base stringByAppendingFormat:@" (%i)", ++retries] stringByAppendingPathExtension:extension]];
-            } else {
-                path = [directory stringByAppendingPathComponent:[base stringByAppendingFormat:@" (%i)", ++retries]];
+- (nullable NSString *)_uniquePathForPath:(NSString *)path errorResponse:(WSKResponse **)response {
+    NSString *const directory = path.stringByDeletingLastPathComponent;
+    NSString *const file = path.lastPathComponent;
+    NSString *const extension = file.pathExtension;
+    NSString *const suffix = extension.length ? [@"." stringByAppendingString:extension] : @"";
+    NSString *base = extension.length ? file.stringByDeletingPathExtension : file;
+    NSUInteger index = 0;
+    for (;;) {
+        // lstat keeps dangling links occupied and asks the destination filesystem
+        // how it counts multibyte characters before a path enters the journal.
+        struct stat info;
+        if (lstat(path.fileSystemRepresentation, &info) == 0) {
+            ++index;
+        } else if (errno == ENOENT) {
+            return path;
+        } else if (errno == ENAMETOOLONG) {
+            // Shorten only a generated sibling, keeping its extension intact.
+            NSUInteger const prefixLength = index && base.length ? [base rangeOfComposedCharacterSequenceAtIndex:base.length - 1].location : 0;
+            if (!prefixLength) {
+                *response = [WSKErrorResponse responseWithClientError:400 message:@"Destination name is too long"];
+                return nil;
             }
-        } while (WSKNamedEntryExistsAtPath(path, NULL));
+            base = [base substringToIndex:prefixLength];
+        } else {
+            *response = [WSKErrorResponse responseWithServerError:500 message:@"Could not inspect the destination"];
+            return nil;
+        }
+        path = [directory stringByAppendingPathComponent:[base stringByAppendingFormat:@" (%lu)%@", (unsigned long)index, suffix]];
     }
-
-    return path;
 }
 
 - (WSKResponse *)listDirectory:(WSKRequest *)request {
@@ -1237,7 +1213,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
             NSString *resolvedName = nil;
             NSString *resolvedItemPath = nil;
             NSString *const type = WSKServableFileTypeAtPath(itemPath, _uploadDirectory, _allowHiddenItems, &resolvedName, &resolvedItemPath);
-            NSDictionary *const effective = [[NSFileManager defaultManager] attributesOfItemAtPath:(resolvedItemPath ?: itemPath) error:NULL];
+            NSDictionary *const effective = [[NSFileManager defaultManager] attributesOfItemAtPath:(resolvedItemPath ? resolvedItemPath : itemPath) error:NULL];
             NSNumber *const size = effective[NSFileSize];  // Nil if the item vanished between the listing and this stat; must not reach the literal below.
 
             if ([type isEqualToString:NSFileTypeRegular] && size && [self _checkFileExtensionForName:item resolvedName:resolvedName]) {
@@ -1344,25 +1320,6 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"\"%@\" cannot be shown inline; use /download instead", [relativePath lastPathComponent]];
     }
 
-    if ([self.delegate respondsToSelector:@selector(webUploader:didDownloadFileAtPath:)]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            // Re-read and re-check inside the block. The property is weak AND mutable, so the
-            // object checked above need not be the one messaged here — a host app that swaps
-            // its delegate for another LIVE object implementing a different subset of these
-            // optional methods raises unrecognized-selector, and nothing in Sources/ catches an
-            // NSException. (Setting it to nil, or letting it deallocate, was always safe: the
-            // weak read yields nil and the message is a no-op.) The strong local also removes a
-            // second weak load between this check and the send. Deliberately NOT a strong
-            // capture at check time: that would keep a delegate the host app has released alive
-            // and deliver into an object mid-teardown.
-            id<WSKWebUploaderDelegate> const delegate = self.delegate;
-
-            if ([delegate respondsToSelector:@selector(webUploader:didDownloadFileAtPath:)]) {
-                [delegate webUploader:self didDownloadFileAtPath:absolutePath];
-            }
-        });
-    }
-
     // Range and If-Range are passed through now. This endpoint built its response with
     // +responseWithFile:isAttachment:, which passes NSMakeRange(NSUIntegerMax, 0) — no range —
     // so a "Range" header was ignored and the whole file came back 200: an interrupted download
@@ -1374,6 +1331,18 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
 
     if (response == nil) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_NotFound message:@"\"%@\" does not exist", relativePath];
+    }
+
+    if ([self.delegate respondsToSelector:@selector(webUploader:didDownloadFileAtPath:)]) {
+        response.bodyDidFinish = ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                // The weak delegate can change while the transfer is in flight.
+                id<WSKWebUploaderDelegate> const delegate = self.delegate;
+                if ([delegate respondsToSelector:@selector(webUploader:didDownloadFileAtPath:)]) {
+                    [delegate webUploader:self didDownloadFileAtPath:absolutePath];
+                }
+            });
+        };
     }
 
     if (serveInline) {
@@ -1433,10 +1402,8 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     }
     __block NSString *publishedPath = nil;
     WSKResponse *const response = [store processRequest:request
-        validate:^WSKResponse *(NSDictionary<NSString *, NSString *> *metadata) {
-            WSKResponse *failure = nil;
-            [self _resumableDestination:metadata uploadRoot:uploadRoot errorResponse:&failure];
-            return failure;
+        validate:^WSKResponse *(NSDictionary<NSString *, NSString *> *metadata, BOOL completed) {
+            return [self _validateResumableUpload:metadata uploadRoot:uploadRoot completed:completed destination:NULL];
         }
         publish:^WSKResponse *(NSString *temporaryPath, NSDictionary<NSString *, NSString *> *metadata, WSKResumableUploadJournalBlock journal) {
             return [self _publishResumableFile:temporaryPath metadata:metadata uploadRoot:uploadRoot journal:journal publishedPath:&publishedPath];
@@ -1449,7 +1416,7 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     return response;
 }
 
-- (nullable NSString *)_resumableDestination:(NSDictionary<NSString *, NSString *> *)metadata uploadRoot:(NSString *)uploadRoot errorResponse:(WSKResponse **)response {
+- (nullable WSKResponse *)_validateResumableUpload:(NSDictionary<NSString *, NSString *> *)metadata uploadRoot:(NSString *)uploadRoot completed:(BOOL)completed destination:(NSString *_Nullable *_Nullable)resultPath {
     NSString *const name = metadata[@"filename"];
     NSString *const path = metadata[@"path"];
     // Search for the literal code unit. NSString's default search can treat a slash followed by
@@ -1457,22 +1424,22 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     BOOL const containsSeparator = [name rangeOfString:@"/" options:NSLiteralSearch].location != NSNotFound;
     if (!name.length || WSKPathContainsNULByte(name) || containsSeparator || [name isEqualToString:@"."] || [name isEqualToString:@".."] ||
         (!_allowHiddenItems && WSKNameIsHidden(name)) || ![self _checkFileExtension:name] || !path || WSKPathContainsNULByte(path)) {
-        *response = [WSKErrorResponse responseWithClientError:403 message:@"Upload destination is not allowed"];
-        return nil;
+        return [WSKErrorResponse responseWithClientError:403 message:@"Upload destination is not allowed"];
     }
     BOOL hidden = NO;
     NSString *const currentRoot = [self _resolvedPathForRelativePath:@"/" hidden:&hidden];
     if (![currentRoot isEqualToString:uploadRoot]) {
-        *response = [WSKErrorResponse responseWithClientError:409 message:@"Upload share changed; reconnect to the original share"];
-        return nil;
+        return [WSKErrorResponse responseWithClientError:409 message:@"Upload share changed; reconnect to the original share"];
     }
     // Resolve through the session's canonical root so a later alias retarget cannot
     // redirect publication to a different share.
     NSString *const directory = WSKResolvedPathForRelativePath(path, uploadRoot, _allowHiddenItems, &hidden);
+    // Replaying a matching receipt cannot publish anything. The host can
+    // move the original folder without invalidating the upload confirmation.
+    if (completed && directory && !hidden) return nil;
     BOOL isDirectory = NO;
     if (!directory || hidden || ![[NSFileManager defaultManager] fileExistsAtPath:directory isDirectory:&isDirectory] || !isDirectory) {
-        *response = [WSKErrorResponse responseWithClientError:403 message:@"Upload directory is unavailable"];
-        return nil;
+        return [WSKErrorResponse responseWithClientError:403 message:@"Upload directory is unavailable"];
     }
     // Reject a known-incompatible volume before receiving the file. A missing
     // capability value is inconclusive, so the final rename remains authoritative.
@@ -1480,26 +1447,28 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     NSURL *const directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
     if ([directoryURL getResourceValue:&supportsExclusiveRenaming forKey:NSURLVolumeSupportsExclusiveRenamingKey error:NULL] &&
         [supportsExclusiveRenaming isEqual:@NO]) {
-        *response = [WSKErrorResponse responseWithServerError:501 message:@"The destination filesystem does not support atomic resumable uploads"];
-        return nil;
+        return [WSKErrorResponse responseWithServerError:501 message:@"The destination filesystem does not support atomic resumable uploads"];
     }
     NSString *const destination = [directory stringByAppendingPathComponent:name];
     if (!WSKPathIsInsideDirectory(destination, directory)) {
-        *response = [WSKErrorResponse responseWithClientError:403 message:@"Upload destination is not allowed"];
-        return nil;
+        return [WSKErrorResponse responseWithClientError:403 message:@"Upload destination is not allowed"];
     }
-    return destination;
+    struct stat info;
+    if (lstat(destination.fileSystemRepresentation, &info) != 0 && errno == ENAMETOOLONG) {
+        return [WSKErrorResponse responseWithClientError:400 message:@"Destination name is too long"];
+    }
+    if (resultPath) *resultPath = destination;
+    return nil;
 }
 
 - (nullable WSKResponse *)_publishResumableFile:(NSString *)temporaryPath metadata:(NSDictionary<NSString *, NSString *> *)metadata uploadRoot:(NSString *)uploadRoot journal:(WSKResumableUploadJournalBlock)journal publishedPath:(NSString *_Nullable *_Nonnull)resultPath {
     NSString *publishedPath;
     @synchronized(_fileOperationLock) {
-        WSKResponse *failure = nil;
-        NSString *const desiredPath = [self _resumableDestination:metadata uploadRoot:uploadRoot errorResponse:&failure];
-        if (!desiredPath) {
-            return failure;
-        }
-        publishedPath = [self _uniquePathForPath:desiredPath];
+        NSString *desiredPath = nil;
+        WSKResponse *failure = [self _validateResumableUpload:metadata uploadRoot:uploadRoot completed:NO destination:&desiredPath];
+        if (failure) return failure;
+        publishedPath = [self _uniquePathForPath:desiredPath errorResponse:&failure];
+        if (!publishedPath) return failure;
         if (![self shouldUploadFileAtPath:publishedPath withTemporaryFile:temporaryPath]) {
             return [WSKErrorResponse responseWithClientError:403 message:@"Uploading this file is not permitted"];
         }
@@ -1582,7 +1551,7 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
             for (NSUInteger i = 0; i < sizeof(digest); i++) {
                 [actual appendFormat:@"%02x", digest[i]];
             }
-            if (![actual isEqualToString:metadata[@"sha256"]]) {
+            if (![metadata[@"sha256"] isEqualToString:actual]) {
                 error = WSKMakePosixError(EIO);
                 success = NO;
             }
@@ -1703,7 +1672,9 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     NSError *error = nil;
     BOOL moved;
     @synchronized(_fileOperationLock) {
-        absolutePath = [self _uniquePathForPath:desiredPath];
+        WSKResponse *failure = nil;
+        absolutePath = [self _uniquePathForPath:desiredPath errorResponse:&failure];
+        if (!absolutePath) return failure;
 
         if (![self shouldUploadFileAtPath:absolutePath withTemporaryFile:file.temporaryPath]) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Uploading file \"%@\" to \"%@\" is not permitted", file.fileName, relativePath];
@@ -1852,10 +1823,11 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Moving \"%@\" onto itself is not allowed", oldRelativePath];
         }
 
-        newAbsolutePath = [self _uniquePathForPath:desiredNewPath];
+        WSKResponse *failure = nil;
+        newAbsolutePath = [self _uniquePathForPath:desiredNewPath errorResponse:&failure];
+        if (!newAbsolutePath) return failure;
 
-        // The hidden check ran on newRelativePath above; -_uniquePathForPath: only ever
-        // appends " (n)" to the leaf, so it cannot turn a visible name into a hidden one.
+        // The unique sibling retains the first character, so the hidden check still applies.
         NSString *const newItemName = [newAbsolutePath lastPathComponent];
 
         if (!isDirectory && ![self _checkFileExtension:newItemName]) {
@@ -2076,7 +2048,9 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     NSError *error = nil;
     BOOL created;
     @synchronized(_fileOperationLock) {
-        absolutePath = [self _uniquePathForPath:desiredPath];
+        WSKResponse *failure = nil;
+        absolutePath = [self _uniquePathForPath:desiredPath errorResponse:&failure];
+        if (!absolutePath) return failure;
 
         if (![self shouldCreateDirectoryAtPath:absolutePath]) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Creating directory \"%@\" is not permitted", relativePath];

@@ -8,6 +8,7 @@
   var MAX_CLEANUP = 128;
   var MAX_FILE = 8 * 1024 * 1024 * 1024;
   var LIFETIME = 24 * 60 * 60 * 1000;
+  var REQUEST_TIMEOUT = 30000;
 
   function uuid() {
     var bytes = new Uint8Array(16);
@@ -197,28 +198,45 @@
     var xhr = new root.XMLHttpRequest();
     job.xhr = xhr;
     var settled = false;
+    function resetDeadline() {
+      if (settled || generation !== job.generation) return;
+      root.clearTimeout(job.timer);
+      job.timer = root.setTimeout(function() {
+        if (settled || generation !== job.generation) return;
+        xhr.abort();
+        finish();
+      }, REQUEST_TIMEOUT);
+    }
     function finish() {
       if (settled || generation !== job.generation) return;
       settled = true;
+      root.clearTimeout(job.timer);
+      job.timer = null;
       job.xhr = null;
       callback(xhr);
     }
     try {
       xhr.open(method, url, true);
-      xhr.timeout = 30000;
       xhr.setRequestHeader('Tus-Resumable', '1.0.0');
       Object.keys(headers || {}).forEach(function(name) { xhr.setRequestHeader(name, headers[name]); });
       xhr.onload = finish;
       xhr.onerror = finish;
       xhr.ontimeout = finish;
       xhr.onabort = finish;
-      if (body && xhr.upload && !job.cancelling) {
+      if (body && body.size && xhr.upload) {
+        // XHR.timeout covers the whole transfer. Give slow uploads a fresh
+        // inactivity window on forward progress and on entering response wait.
+        var sent = 0;
+        resetDeadline();
         xhr.upload.onprogress = function(event) {
-          if (generation === job.generation && event.lengthComputable) {
+          if (!settled && generation === job.generation && event.loaded > sent) {
+            sent = event.loaded;
+            resetDeadline();
             self.state(job, 'Uploading', Math.min(99, (job.offset + event.loaded) / job.file.size * 100));
           }
         };
-      }
+        xhr.upload.onload = resetDeadline;
+      } else xhr.timeout = REQUEST_TIMEOUT;
       xhr.send(body || null);
     } catch (e) {
       // Includes requests refused by the browser before they reach the network.
@@ -317,6 +335,12 @@
     // Persist uncertainty before sending: a reload can interrupt any callback.
     var previouslyUncertain = job.record.createUncertain === true ||
       (job.record.createUncertain === undefined && job.record.started);
+    // POST itself publishes an empty file. The key stops being idempotent
+    // once its receipt expires, so only inspect the existing session.
+    if (previouslyUncertain && job.record.size === 0) {
+      this.head(job);
+      return;
+    }
     // Even after this attempt succeeds, the original request may still arrive.
     if (previouslyUncertain) job.record.lateCreatePossible = true;
     job.record.started = true;
@@ -371,30 +395,43 @@
         }
         job.needHead = false;
         self.patch(job);
+      } else if (xhr.status === 409 && job.record.size === 0) {
+        // An existing empty session may still be awaiting publication. PATCH
+        // can finish that session but can never create a replacement.
+        self.patch(job, true);
       } else if (xhr.status === 404 || xhr.status === 410) {
-        // Do not silently create a second file: a completed receipt might have
-        // expired too. The user decides whether to start this file again.
-        self.forget(job.record);
-        self.finish(job, 'The saved upload expired or was removed. Select the file again to start a new upload.');
+        self.missingSession(job);
       } else if (xhr.status === 200) self.pause(job, 'The server returned invalid saved progress');
       else self.failedRequest(job, xhr);
     });
   };
 
-  Queue.prototype.patch = function(job) {
-    if (job.offset === job.file.size) { this.complete(job); return; }
+  Queue.prototype.missingSession = function(job) {
+    var record = job.record;
+    // A delayed original POST could still arrive after a missing HEAD.
+    var needsCleanup = !record.created || record.lateCreatePossible;
+    if (needsCleanup) this.saveCleanup(record);
+    else this.forget(record);
+    this.finish(job, 'Could not confirm completion. Check the destination before selecting the file again to start a new upload.');
+    if (needsCleanup) this.cleanup(record);
+  };
+
+  Queue.prototype.patch = function(job, finishEmpty) {
+    if (job.offset === job.file.size && !finishEmpty) { this.complete(job); return; }
     var self = this;
-    var offset = job.offset;
+    var offset = finishEmpty ? 0 : job.offset;
     var end = Math.min(offset + (job.chunkSize || CHUNK), job.file.size);
-    this.state(job, 'Uploading', offset / job.file.size * 100);
+    this.state(job, 'Uploading', job.file.size ? offset / job.file.size * 100 : 0);
     this.request(job, 'PATCH', '/uploads/' + job.record.key, {
       'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset)
     }, job.file.slice(offset, end), function(xhr) {
-      if (xhr.status === 204 && self.acceptOffset(job, xhr) && job.offset === end) {
+      if (xhr.status === 204 && self.acceptOffset(job, xhr, finishEmpty) && job.offset === end) {
         job.failures = 0;
         job.failureSince = null;
         self.patch(job);
-      } else if (xhr.status === 413) {
+      } else if (xhr.status === 404 || xhr.status === 410) {
+        self.missingSession(job);
+      } else if (xhr.status === 413 && !finishEmpty) {
         // A restarted listener may have a smaller staging budget. Retry only
         // if HEAD confirms a smaller slice will fit.
         self.head(job, end - offset);

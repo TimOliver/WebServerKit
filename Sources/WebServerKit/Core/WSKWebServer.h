@@ -180,7 +180,8 @@ typedef void (^WSKBuiltInLoggerBlock)(int level, NSString *_Nonnull message) NS_
 
 /**
  *  Starts the server with explicit options. This method is the designated way
- *  to start the server.
+ *  to start the server. On iOS and tvOS, startup reads the application state
+ *  on the main thread. Keep the main queue free if starting from a worker.
  *
  *  Returns NO if the server failed to start and sets "error" argument if not NULL.
  */
@@ -335,9 +336,9 @@ typedef void (^WSKBuiltInLoggerBlock)(int level, NSString *_Nonnull message) NS_
 
 /**
  *  Adds a handler to the server to respond to incoming "GET" HTTP requests
- *  with a case-insensitive path inside a base path with the corresponding file
- *  inside a local directory. If no local file matches the request path, a 404
- *  HTTP status code is returned to the client.
+ *  below a case-insensitive URL prefix. Filenames follow the local filesystem's
+ *  case rules. Missing files return 404. Directory URLs without a trailing
+ *  slash redirect to the slash-terminated path with the original query.
  *
  *  The "indexFilename" argument allows to specify an "index" file name to use
  *  when the request path corresponds to a directory.

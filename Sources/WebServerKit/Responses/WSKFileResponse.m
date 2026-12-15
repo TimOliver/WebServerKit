@@ -125,6 +125,10 @@ static NSString *_EscapeExtValue(NSString *string) {
 }
 
 - (instancetype)initWithFile:(NSString *)path byteRange:(NSRange)range isAttachment:(BOOL)attachment ifRange:(NSString *)ifRange mimeTypeOverrides:(NSDictionary<NSString *, NSString *> *)overrides {
+    return [self initWithFile:path byteRange:range isAttachment:attachment ifRange:ifRange mimeTypeOverrides:overrides openError:NULL];
+}
+
+- (instancetype)initWithFile:(NSString *)path byteRange:(NSRange)range isAttachment:(BOOL)attachment ifRange:(NSString *)ifRange mimeTypeOverrides:(NSDictionary<NSString *, NSString *> *)overrides openError:(int *)openError {
     // [super init] and the sentinel come first so that every failure below can simply
     // "return nil": ARC deallocates a nil-returning initializer's receiver, so -dealloc is
     // what closes the descriptor on those paths, and it must never see a zeroed _file.
@@ -155,6 +159,9 @@ static NSString *_EscapeExtValue(NSString *string) {
     // 0 is a legal descriptor, so only a negative result means failure. O_NOFOLLOW makes a
     // symlink fail here with ELOOP, preserving the refusal a type check would have made.
     if (_file < 0) {
+        if (openError) {
+            *openError = errno;
+        }
         WSK_LOG_ERROR(@"Refusing to serve \"%@\": %s (%i)", path, strerror(errno), errno);
         return nil;
     }

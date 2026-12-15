@@ -106,9 +106,14 @@ static NSString *WSKPatchUpload(NSUInteger port, NSString *location, NSUInteger 
 
 @interface WSKUploadImportDelegate : NSObject <WSKWebUploaderDelegate>
 @property (nonatomic, copy) void (^onUpload)(NSString *path);
+@property (nonatomic, copy) void (^onDownload)(NSString *path);
 @end
 
 @implementation WSKUploadImportDelegate
+- (void)webUploader:(WSKWebUploader *)uploader didDownloadFileAtPath:(NSString *)path {
+    (void)uploader;
+    if (self.onDownload) self.onDownload(path);
+}
 - (void)webUploader:(WSKWebUploader *)uploader didUploadFileAtPath:(NSString *)path {
     (void)uploader;
     if (self.onUpload) self.onUpload(path);
@@ -166,7 +171,7 @@ static NSUInteger WSKUploadStoredFileCount(NSString *root) {
     for (NSString *const relativePath in [fm subpathsOfDirectoryAtPath:directory error:NULL]) {
         if ([relativePath isEqualToString:@".lock"]) continue;  // The store's coordination inode is not session data.
         NSDictionary *const attributes = [fm attributesOfItemAtPath:[directory stringByAppendingPathComponent:relativePath] error:NULL];
-        if ([attributes[NSFileType] isEqual:NSFileTypeRegular]) count++;
+        if ([NSFileTypeRegular isEqual:attributes[NSFileType]]) count++;
     }
     return count;
 }
@@ -237,7 +242,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     headers[@"Tus-Resumable"] = @"1.0.0";
     WSKRequest *const create = [[WSKRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/uploads") headers:headers path:@"/uploads" query:@{}];
     WSKResponse *const created = [store processRequest:create
-        validate:^WSKResponse *(NSDictionary *metadata) {
+        validate:^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) {
             (void)metadata;
             return nil;
         }
@@ -302,7 +307,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             store.identityReadError = injected.intValue;
             WSKRequest *const head = [[WSKRequest alloc] initWithMethod:@"HEAD" url:LiteralURL(@"http://localhost/session") headers:@{@"Tus-Resumable": @"1.0.0"} path:location query:@{}];
             __block NSUInteger publications = 0;
-            WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata) { (void)metadata; return nil; };
+            WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) { (void)metadata; return nil; };
             WSKResumableUploadPublicationBlock const publish = ^WSKResponse *(NSString *callbackPayload, NSDictionary *metadata, WSKResumableUploadJournalBlock journal) {
                 (void)callbackPayload;
                 (void)metadata;
@@ -353,7 +358,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             WSKResumableUploadStore *const store = [[WSKResumableUploadStore alloc] initWithDirectory:sessions uploadDirectory:share expirationInterval:3600];
             WSKRequest *const head = [[WSKRequest alloc] initWithMethod:@"HEAD" url:LiteralURL(@"http://localhost/session") headers:@{@"Tus-Resumable": @"1.0.0"} path:location query:@{}];
             WSKResponse *const recovered = [store processRequest:head
-                validate:^WSKResponse *(NSDictionary *metadata) { (void)metadata; return nil; }
+                validate:^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) { (void)metadata; return nil; }
                 publish:^WSKResponse *(NSString *callbackPayload, NSDictionary *metadata, WSKResumableUploadJournalBlock journal) {
                     (void)callbackPayload;
                     (void)metadata;
@@ -369,6 +374,44 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         } @finally {
             [fm removeItemAtPath:root error:NULL];
         }
+    }
+}
+
+- (void)testLegacyOversizeCollisionJournalCanResumeFromItsConfirmedOffset {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = WSKUploadCanonicalTempDirectory();
+    XCTAssertNotNil(root);
+    if (!root) return;
+    WSKWebUploader *server = nil;
+    @try {
+        NSDictionary<NSString *, NSString *> *const fixture = [self _publishingFixtureAtRoot:root renamed:NO];
+        XCTAssertNotNil(fixture);
+        if (!fixture) return;
+        NSString *const file = [@"a" stringByPaddingToLength:255 withString:@"a" startingAtIndex:0];
+        NSString *const tooLong = [file stringByAppendingString:@" (1)"];
+        NSString *const manifestPath = fixture[@"manifest"];
+        NSData *const bytes = [NSData dataWithContentsOfFile:manifestPath];
+        XCTAssertNotNil(bytes);
+        if (!bytes) return;
+        NSMutableDictionary *const manifest = [NSJSONSerialization JSONObjectWithData:bytes options:NSJSONReadingMutableContainers error:NULL];
+        NSMutableDictionary *const journal = manifest[@"journal"];
+        journal[@"finalPath"] = [fixture[@"share"] stringByAppendingPathComponent:tooLong];
+        XCTAssertTrue([[NSJSONSerialization dataWithJSONObject:manifest options:0 error:NULL] writeToFile:manifestPath atomically:YES]);
+        server = WSKUploadServerAtRoot(root);
+        XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES} error:NULL]));
+        NSString *const head = WSKUploadSessionRequest(server.port, @"HEAD", fixture[@"location"], @{}, nil);
+        XCTAssertTrue(ReplyHasStatus(head, 200), @"%@", head);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Upload-Offset"), @"3");
+        NSString *const stage = fixture[@"stage"];
+        NSString *const payload = fixture[@"payload"];
+        NSString *const destination = fixture[@"destination"];
+        XCTAssertFalse([fm fileExistsAtPath:stage]);
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:payload], UTF8Data(@"abc"));
+        XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, fixture[@"location"], 3, @"defghi"), 204));
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:destination], UTF8Data(@"abcdefghi"));
+    } @finally {
+        [server stop];
+        [fm removeItemAtPath:root error:NULL];
     }
 }
 
@@ -391,7 +434,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         headers[@"Content-Length"] = @"0";
         headers[@"Tus-Resumable"] = @"1.0.0";
         WSKRequest *const create = [[WSKRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/uploads") headers:headers path:@"/uploads" query:@{}];
-        WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata) {
+        WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) {
             (void)metadata;
             return nil;
         };
@@ -464,7 +507,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             headers[@"Tus-Resumable"] = @"1.0.0";
             WSKRequest *const create = [[WSKRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/uploads") headers:headers path:@"/uploads" query:@{}];
             __block BOOL allowPublication = YES;
-            WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata) {
+            WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) {
                 (void)metadata;
                 return allowPublication ? nil : [WSKResponse responseWithStatusCode:403];
             };
@@ -678,7 +721,8 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     BOOL (^const authorization)(NSString *, NSString *) = ^BOOL(NSString *path, NSString *temporaryPath) {
         (void)path;
         @synchronized(approvedBodies) {
-            [approvedBodies addObject:[NSData dataWithContentsOfFile:temporaryPath] ?: [NSData data]];
+            NSData *const body = [NSData dataWithContentsOfFile:temporaryPath];
+            [approvedBodies addObject:body ? body : [NSData data]];
         }
         return YES;
     };
@@ -953,7 +997,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     headers[@"Tus-Resumable"] = @"1.0.0";
     WSKRequest *const create = [[WSKRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/uploads") headers:headers path:@"/uploads" query:@{}];
     __block NSUInteger publications = 0;
-    WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata) {
+    WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) {
         (void)metadata;
         return nil;
     };
@@ -1061,7 +1105,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 NSString *const reply = WSKPatchUpload(server.port, locations[i], i + 1, [bodies[i] substringFromIndex:i + 1]);
                 @synchronized(replies) {
-                    [replies addObject:reply ?: @"missing reply"];
+                    [replies addObject:reply ? reply : @"missing reply"];
                 }
             });
         }
@@ -1089,6 +1133,50 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             NSString *const length = [NSString stringWithFormat:@"%lu", (unsigned long)UTF8Data(bodies[i]).length];
             XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Upload-Offset"), length);
         }
+    } @finally {
+        [server stop];
+        [fm removeItemAtPath:root error:NULL];
+    }
+}
+
+- (void)testResumableCollisionFitsLongNamesAndLeavesImpossibleOnesCancellable {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    WSKWebUploader *const server = WSKUploadServerAtRoot(root);
+    XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES} error:NULL]));
+    @try {
+        for (NSString *const character in @[@"x", @"雪"]) {
+            NSString *const base = [@"" stringByPaddingToLength:251 withString:character startingAtIndex:0];
+            NSString *const name = [base stringByAppendingString:@".txt"];
+            NSString *const original = [server.uploadDirectory stringByAppendingPathComponent:name];
+            XCTAssertTrue([UTF8Data(@"first") writeToFile:original atomically:NO]);
+            NSString *const created = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, name, @"second");
+            XCTAssertTrue(ReplyHasStatus(created, 201), @"%@", created);
+            NSString *const location = WSKUploadReplyHeader(created, @"Location");
+            if (!location) return;
+            NSString *const patch = WSKPatchUpload(server.port, location, 0, @"second");
+            XCTAssertTrue(ReplyHasStatus(patch, 204), @"%@", patch);
+            NSString *const head = WSKUploadSessionRequest(server.port, @"HEAD", location, @{}, nil);
+            XCTAssertTrue(ReplyHasStatus(head, 200), @"%@", head);
+            XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Upload-Offset"), @"6");
+            NSString *const sibling = [[base substringToIndex:247] stringByAppendingString:@" (1).txt"];
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:[server.uploadDirectory stringByAppendingPathComponent:sibling]], UTF8Data(@"second"));
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:original], UTF8Data(@"first"));
+        }
+        NSString *const name = [@"x." stringByPaddingToLength:255 withString:@"y" startingAtIndex:0];
+        NSString *const original = [server.uploadDirectory stringByAppendingPathComponent:name];
+        XCTAssertTrue([UTF8Data(@"first") writeToFile:original atomically:NO]);
+        NSString *const created = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, name, @"x");
+        NSString *const location = WSKUploadReplyHeader(created, @"Location");
+        XCTAssertNotNil(location);
+        if (!location) return;
+        XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, location, 0, @"x"), 400));
+        NSString *const head = WSKUploadSessionRequest(server.port, @"HEAD", location, @{}, nil);
+        XCTAssertTrue(ReplyHasStatus(head, 200), @"%@", head);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Upload-Offset"), @"0");
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"DELETE", location, @{}, nil), 204));
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:original], UTF8Data(@"first"));
+        XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, [name stringByAppendingString:@"z"], @"x"), 400));
     } @finally {
         [server stop];
         [fm removeItemAtPath:root error:NULL];
@@ -1167,6 +1255,63 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     } @finally {
         [server stop];
         [fm removeItemAtPath:root error:NULL];
+    }
+}
+
+- (void)testCompletedCreationCanBeConfirmedAfterItsFolderMoves {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    WSKWebUploader *const server = WSKUploadServerAtRoot(root);
+    NSString *const inbox = [server.uploadDirectory stringByAppendingPathComponent:@"Inbox"];
+    NSString *const moved = [server.uploadDirectory stringByAppendingPathComponent:@"Archive"];
+    XCTAssertTrue([fm createDirectoryAtPath:inbox withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES} error:NULL]));
+    @try {
+        NSMutableDictionary<NSString *, NSString *> *const headers = [WSKUploadCreationHeaders(NSUUID.UUID.UUIDString, @"blank.txt", @"") mutableCopy];
+        headers[@"Upload-Metadata"] = [headers[@"Upload-Metadata"] stringByReplacingOccurrencesOfString:@"path Lw==" withString:[@"path " stringByAppendingString:[UTF8Data(@"/Inbox/") base64EncodedStringWithOptions:0]]];
+        NSString *const created = WSKUploadSessionRequest(server.port, @"POST", @"/uploads", headers, @"");
+        XCTAssertTrue(ReplyHasStatus(created, 201), @"%@", created);
+        XCTAssertTrue([fm moveItemAtPath:inbox toPath:moved error:NULL]);
+        NSString *const repeated = WSKUploadSessionRequest(server.port, @"POST", @"/uploads", headers, @"");
+        XCTAssertTrue(ReplyHasStatus(repeated, 201), @"%@", repeated);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(repeated, @"Location"), WSKUploadReplyHeader(created, @"Location"));
+        XCTAssertEqualObjects(WSKUploadReplyHeader(repeated, @"Upload-Offset"), @"0");
+        server.allowedFileExtensions = @[@"jpg"];
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"POST", @"/uploads", headers, @""), 403));
+        server.allowedFileExtensions = nil;
+        XCTAssertTrue([fm createSymbolicLinkAtPath:inbox withDestinationPath:root error:NULL]);
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"POST", @"/uploads", headers, @""), 403));
+        XCTAssertTrue([fm removeItemAtPath:inbox error:NULL]);
+        headers[@"Upload-Key"] = NSUUID.UUID.UUIDString;
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"POST", @"/uploads", headers, @""), 403));
+        XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:moved error:NULL], @[@"blank.txt"]);
+        XCTAssertFalse([fm fileExistsAtPath:inbox]);
+    } @finally {
+        [server stop];
+        [fm removeItemAtPath:root error:NULL];
+    }
+}
+
+- (void)testResumablePatchAcceptsMixedCaseMediaTypeOnlyWithCorrectSubtype {
+    NSString *const root = MakeTempDirectory();
+    WSKWebUploader *const server = WSKUploadServerAtRoot(root);
+    XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES} error:NULL]));
+    @try {
+        NSString *const created = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"file.txt", @"abc");
+        NSString *const location = WSKUploadReplyHeader(created, @"Location");
+        XCTAssertNotNil(location);
+        if (!location) return;
+        NSMutableDictionary *const headers = [@{@"Upload-Offset": @"0"} mutableCopy];
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"PATCH", location, headers, @"abc"), 415));
+        headers[@"Content-Type"] = @"Application/Octet-Stream";
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"PATCH", location, headers, @"abc"), 415));
+        headers[@"Content-Type"] = @"Application/Offset+Octet-Stream";
+        NSString *const accepted = WSKUploadSessionRequest(server.port, @"PATCH", location, headers, @"abc");
+        XCTAssertTrue(ReplyHasStatus(accepted, 204), @"%@", accepted);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(accepted, @"Upload-Offset"), @"3");
+    } @finally {
+        [server stop];
+        [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
     }
 }
 
@@ -1328,7 +1473,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         for (NSUInteger index = 0; index < 130; ++index) {
             NSString *const path = [@"/uploads/" stringByAppendingString:NSUUID.UUID.UUIDString];
             WSKRequest *const request = [[WSKRequest alloc] initWithMethod:@"DELETE" url:LiteralURL(@"http://localhost/session") headers:headers path:path query:@{}];
-            WSKResponse *const response = [store processRequest:request validate:^WSKResponse *(NSDictionary *metadata) {
+            WSKResponse *const response = [store processRequest:request validate:^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) {
                 XCTFail(@"Cancellation cannot validate a new upload");
                 return nil;
             } publish:^WSKResponse *(NSString *payload, NSDictionary *metadata, WSKResumableUploadJournalBlock journal) {
@@ -1489,7 +1634,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
     XCTAssertTrue([server startWithOptions:options error:NULL]);
     @try {
-        for (id damaged in @[@"[]", @"{", NSNull.null]) {
+        for (NSObject *damaged in @[@"[]", @"{", NSNull.null]) {
             NSString *const key = NSUUID.UUID.UUIDString.lowercaseString;
             NSString *const creation = WSKCreateUpload(server.port, key, @"incomplete.txt", @"abcdef");
             XCTAssertTrue(ReplyHasStatus(creation, 201), @"%@", creation);
@@ -1498,7 +1643,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             NSString *const session = [[root stringByAppendingPathComponent:@"sessions"] stringByAppendingPathComponent:key];
             NSString *const manifest = [session stringByAppendingPathComponent:@"manifest.json"];
             if ([damaged isKindOfClass:NSString.class]) {
-                XCTAssertTrue([damaged writeToFile:manifest atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+                XCTAssertTrue([(NSString *)damaged writeToFile:manifest atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
             } else {
                 XCTAssertTrue([fm removeItemAtPath:manifest error:NULL]);
             }
@@ -1579,7 +1724,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     WSKRequest *const create = [[WSKRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/uploads") headers:headers path:@"/uploads" query:@{}];
     NSString *const path = [@"/uploads/" stringByAppendingString:key];
     WSKRequest *const head = [[WSKRequest alloc] initWithMethod:@"HEAD" url:LiteralURL([@"http://localhost" stringByAppendingString:path]) headers:@{@"Tus-Resumable": @"1.0.0"} path:path query:@{}];
-    WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata) { (void)metadata; return nil; };
+    WSKResumableUploadValidationBlock const validate = ^WSKResponse *(NSDictionary *metadata, __unused BOOL completed) { (void)metadata; return nil; };
     WSKResumableUploadPublicationBlock const publish = ^WSKResponse *(NSString *payload, NSDictionary *metadata, WSKResumableUploadJournalBlock journal) {
         (void)payload;
         (void)metadata;
@@ -1731,6 +1876,96 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     }
 }
 
+- (void)testReplacementShareHasIndependentQuotaAndCannotResumeOriginalSessions {
+    for (NSNumber *const completed in @[@NO, @YES]) {
+        NSFileManager *const fm = NSFileManager.defaultManager;
+        NSString *const root = MakeTempDirectory();
+        NSString *const share = [root stringByAppendingPathComponent:@"share"];
+        NSString *const saved = [root stringByAppendingPathComponent:@"saved"];
+        NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+        WSKWebUploader *server = WSKUploadServerAtRoot(root);
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        @try {
+            NSMutableArray<NSString *> *const locations = [NSMutableArray array];
+            for (NSUInteger i = 0; i < 5; ++i) {
+                NSString *const created = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"old.txt", @"ab");
+                NSString *const location = WSKUploadReplyHeader(created, @"Location");
+                XCTAssertNotNil(location);
+                if (!location) return;
+                XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, location, 0, completed.boolValue ? @"ab" : @"a"), 204));
+                [locations addObject:location];
+            }
+            [server stop];
+            NSString *const expiredKey = locations.lastObject.lastPathComponent;
+            NSString *const expired = [server.resumableUploadDirectory stringByAppendingPathComponent:expiredKey];
+            NSString *const manifestPath = [expired stringByAppendingPathComponent:@"manifest.json"];
+            NSData *const bytes = [NSData dataWithContentsOfFile:manifestPath];
+            XCTAssertNotNil(bytes);
+            if (!bytes) return;
+            NSMutableDictionary *const manifest = [NSJSONSerialization JSONObjectWithData:bytes options:NSJSONReadingMutableContainers error:NULL];
+            manifest[@"expires"] = @0;
+            XCTAssertTrue([[NSJSONSerialization dataWithJSONObject:manifest options:0 error:NULL] writeToFile:manifestPath atomically:YES]);
+            XCTAssertTrue([fm moveItemAtPath:share toPath:saved error:NULL]);
+            server = WSKUploadServerAtRoot(root);
+            XCTAssertTrue([server startWithOptions:options error:NULL]);
+            NSString *const replacement = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"new.txt", @"x");
+            XCTAssertTrue(ReplyHasStatus(replacement, 201), @"%@", replacement);
+            XCTAssertFalse([fm fileExistsAtPath:expired]);
+            NSString *const old = locations.firstObject;
+            XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"HEAD", old, @{}, nil), 410));
+            XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"DELETE", old, @{}, nil), 410));
+            XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, old, 1, @"b"), 410));
+            XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:share error:NULL], @[]);
+            [server stop];
+            XCTAssertTrue([fm moveItemAtPath:share toPath:[root stringByAppendingPathComponent:@"replacement"] error:NULL]);
+            XCTAssertTrue([fm moveItemAtPath:saved toPath:share error:NULL]);
+            server = WSKUploadServerAtRoot(root);
+            XCTAssertTrue([server startWithOptions:options error:NULL]);
+            NSString *const restored = WSKUploadSessionRequest(server.port, @"HEAD", old, @{}, nil);
+            XCTAssertTrue(ReplyHasStatus(restored, 200), @"%@", restored);
+            XCTAssertEqualObjects(WSKUploadReplyHeader(restored, @"Upload-Offset"), completed.boolValue ? @"2" : @"1");
+            if (!completed.boolValue) {
+                XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, old, 1, @"b"), 204));
+            }
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:[share stringByAppendingPathComponent:@"old.txt"]], UTF8Data(@"ab"));
+        } @finally {
+            [server stop];
+            [fm removeItemAtPath:root error:NULL];
+        }
+    }
+}
+
+- (void)testMalformedShareIdentitiesStillReserveTheirMaximumLength {
+    NSString *const root = MakeTempDirectory();
+    WSKWebUploader *const server = WSKUploadServerAtRoot(root);
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    @try {
+        NSMutableArray<NSString *> *const paths = [NSMutableArray array];
+        for (NSUInteger i = 0; i < 4; ++i) {
+            NSString *const key = NSUUID.UUID.UUIDString.lowercaseString;
+            XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, key, @"a.txt", @"x"), 201));
+            NSString *const session = [server.resumableUploadDirectory stringByAppendingPathComponent:key];
+            [paths addObject:[session stringByAppendingPathComponent:@"manifest.json"]];
+        }
+        [server stop];
+        for (NSString *const path in paths) {
+            NSData *const bytes = [NSData dataWithContentsOfFile:path];
+            XCTAssertNotNil(bytes);
+            if (!bytes) return;
+            NSMutableDictionary *const manifest = [NSJSONSerialization JSONObjectWithData:bytes options:NSJSONReadingMutableContainers error:NULL];
+            NSMutableDictionary *const binding = manifest[@"binding"];
+            binding[@"inode"] = NSNull.null;
+            XCTAssertTrue([[NSJSONSerialization dataWithJSONObject:manifest options:0 error:NULL] writeToFile:path atomically:YES]);
+        }
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"new.txt", @"x"), 413));
+    } @finally {
+        [server stop];
+        [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+    }
+}
+
 - (void)testResumableUploadAdmissionBoundsDeclaredLengthAndActiveSessions {
     NSFileManager *const fm = [NSFileManager defaultManager];
     NSString *const root = MakeTempDirectory();
@@ -1811,6 +2046,43 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
 
     XCTAssertNotNil(server);
     [[NSFileManager defaultManager] removeItemAtPath:dir error:NULL];
+}
+
+- (void)testUploaderNotifiesOnlySuccessfulDownloadAndPreviewBodies {
+    NSString *const dir = MakeTempDirectory();
+    XCTAssertTrue([UTF8Data(@"0123456789") writeToFile:[dir stringByAppendingPathComponent:@"sample.png"] atomically:YES]);
+    WSKWebUploader *const server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    WSKUploadImportDelegate *const delegate = [[WSKUploadImportDelegate alloc] init];
+    server.delegate = delegate;
+    __block NSUInteger count = 0;
+    delegate.onDownload = ^(NSString *path) {
+        XCTAssertTrue(NSThread.isMainThread);
+        XCTAssertEqualObjects(path.lastPathComponent, @"sample.png");
+        ++count;
+    };
+    XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES} error:NULL]));
+    @try {
+        NSString *const download = @"/download?path=%2Fsample.png";
+        NSString *const head = WSKUploadSessionRequest(server.port, @"HEAD", download, @{}, nil);
+        XCTAssertTrue(ReplyHasStatus(head, 200), @"%@", head);
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"GET", download, @{@"If-None-Match": @"*"}, nil), 304));
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"GET", download, @{@"If-Match": @"\"stale\""}, nil), 412));
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"GET", download, @{@"Range": @"bytes=99-"}, nil), 416));
+        XCTestExpectation *const skipped = [self expectationWithDescription:@"No bodyless transfers reported"];
+        dispatch_async(dispatch_get_main_queue(), ^{ [skipped fulfill]; });
+        [self waitForExpectations:@[skipped] timeout:5.0];
+        XCTAssertEqual(count, (NSUInteger)0);
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"GET", download, @{}, nil), 200));
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"GET", download, @{@"Range": @"bytes=2-4"}, nil), 206));
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"GET", @"/preview?path=%2Fsample.png", @{}, nil), 200));
+        XCTestExpectation *const done = [self expectationWithDescription:@"Successful bodies reported on main queue"];
+        dispatch_async(dispatch_get_main_queue(), ^{ [done fulfill]; });
+        [self waitForExpectations:@[done] timeout:5.0];
+        XCTAssertEqual(count, (NSUInteger)3);
+    } @finally {
+        [server stop];
+        [NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+    }
 }
 
 // The uploader's /download built its response with +responseWithFile:isAttachment:, which passes

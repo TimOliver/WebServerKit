@@ -66,6 +66,22 @@ static NSDictionary *WSKResumeDictionary(NSDictionary *dictionary, NSString *key
     return [value isKindOfClass:NSDictionary.class] ? value : nil;
 }
 
+// Only a well-formed identity can establish that a session belongs to another
+// share. An unreadable binding must still reserve space against the quota.
+static BOOL WSKResumeValidBinding(NSDictionary *binding) {
+    NSString *const path = WSKResumeString(binding, @"path");
+    if (binding.count != 3 || ![path hasPrefix:@"/"] || WSKPathContainsNULByte(path)) {
+        return NO;
+    }
+    for (NSString *key in @[@"device", @"inode"]) {
+        NSNumber *const number = WSKResumeNumber(binding, key);
+        if (!number || CFGetTypeID((__bridge CFTypeRef)number) == CFBooleanGetTypeID() || ![number isEqualToNumber:@(number.unsignedLongLongValue)]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 // Resolve existing ancestors before creating anything. A configured store may
 // have a missing suffix, but a symlink in its parent must never redirect private
 // upload state into the served directory.
@@ -442,7 +458,7 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
     NSNumber *const expires = manifest[@"expires"];
     NSString *const state = manifest[@"state"];
     NSDictionary *const metadata = [self _metadata:manifest[@"metadataHeader"]];
-    if (![length isKindOfClass:NSNumber.class] || ![offset isKindOfClass:NSNumber.class] || ![expires isKindOfClass:NSNumber.class] || !isfinite(expires.doubleValue) || length.longLongValue < 0 || offset.longLongValue < 0 || length.unsignedLongLongValue > WSKResumeFileLimit || offset.unsignedLongLongValue > length.unsignedLongLongValue || ![@[@"active", @"publishing", @"complete"] containsObject:state] || ![WSKResumeDictionary(manifest, @"binding") isEqual:_binding] || !metadata || ![metadata isEqual:manifest[@"metadata"]]) {
+    if (![length isKindOfClass:NSNumber.class] || ![offset isKindOfClass:NSNumber.class] || ![expires isKindOfClass:NSNumber.class] || !isfinite(expires.doubleValue) || length.longLongValue < 0 || offset.longLongValue < 0 || length.unsignedLongLongValue > WSKResumeFileLimit || offset.unsignedLongLongValue > length.unsignedLongLongValue || ![@[@"active", @"publishing", @"complete"] containsObject:state] || !WSKResumeValidBinding(WSKResumeDictionary(manifest, @"binding")) || !metadata || ![metadata isEqual:manifest[@"metadata"]]) {
         if (error) {
             *error = WSKMakePosixError(EINVAL);
         }
@@ -452,6 +468,15 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
         if (error) {
             *error = WSKMakePosixError(EINVAL);
         }
+        return nil;
+    }
+    return manifest;
+}
+
+- (NSMutableDictionary *)_loadBoundSession:(NSString *)path error:(NSError **)error {
+    NSMutableDictionary *const manifest = [self _load:path error:error];
+    if (manifest && ![WSKResumeDictionary(manifest, @"binding") isEqual:_binding]) {
+        if (error) *error = WSKMakePosixError(EINVAL);
         return nil;
     }
     return manifest;
@@ -478,6 +503,11 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
     struct stat info;
     if ([self _statPath:path result:&info] < 0) {
         int const code = errno;
+        // Older versions could journal an oversized collision suffix. The
+        // parent was resolved by _validJournal: but this leaf cannot exist.
+        if (code == ENAMETOOLONG && [path isEqualToString:WSKResumeString(journal, @"finalPath")]) {
+            return NO;
+        }
         // Inability to inspect the published file is not proof that the rename
         // did not happen. Retain the publishing journal until storage is readable.
         if (error && code != ENOENT && code != ENOTDIR) {
@@ -728,6 +758,14 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
         NSString *const path = [self _sessionPath:name];
         NSError *error = nil;
         NSMutableDictionary *const manifest = [self _load:path error:&error];
+        if (manifest && ![WSKResumeDictionary(manifest, @"binding") isEqual:_binding]) {
+            // A replacement share can reuse this store. Preserve the old session
+            // until its own expiry and never follow its journal into another root.
+            if (WSKResumeNumber(manifest, @"expires").doubleValue <= now) {
+                [self _removeSession:path manifest:nil error:NULL];
+            }
+            continue;
+        }
         if (manifest && ![self _removeUnjournaledStages:path manifest:manifest error:&error]) {
             continue;
         }
@@ -845,7 +883,7 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
         [self _truncatePayload:path offset:WSKResumeNumber(manifest, @"offset").unsignedLongLongValue error:NULL];
         return WSKResumeResponse(422);
     }
-    WSKResponse *const rejected = validate(metadata);
+    WSKResponse *const rejected = validate(metadata, NO);
     if (rejected) {
         [self _truncatePayload:path offset:WSKResumeNumber(manifest, @"offset").unsignedLongLongValue error:NULL];
         return rejected;
@@ -912,15 +950,11 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
     if (!WSKResumeDecimal(WSKResumeHeader(request, @"Upload-Length"), &length) || !metadata || WSKResumeHeader(request, @"Upload-Defer-Length") || WSKResumeHeader(request, @"Upload-Concat")) {
         return WSKResumeResponse(400);
     }
-    WSKResponse *const rejected = validate(metadata);
-    if (rejected) {
-        return rejected;
-    }
     NSString *const path = [self _sessionPath:identifier];
     NSError *error = nil;
     struct stat existing;
     if (lstat(path.fileSystemRepresentation, &existing) == 0) {
-        NSMutableDictionary *const manifest = [self _load:path error:&error];
+        NSMutableDictionary *const manifest = [self _loadBoundSession:path error:&error];
         if (!manifest) {
             return WSKResumeManifestIsInvalid(error) ? WSKResumeResponse(409) : WSKResumeError(error);
         }
@@ -930,6 +964,10 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
         if (![self _recover:manifest at:path error:&error]) {
             return WSKResumeError(error);
         }
+        // Like HEAD, a matching receipt only confirms a previous publication.
+        // The destination may already have been moved by the upload delegate.
+        WSKResponse *const rejected = validate(metadata, [WSKResumeString(manifest, @"state") isEqualToString:@"complete"]);
+        if (rejected) return rejected;
         WSKResponse *const completionError = [self _completeEmptyUpload:manifest at:path validate:validate publish:publish];
         if (completionError) {
             return completionError;
@@ -939,6 +977,8 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
     if (errno != ENOENT) {
         return WSKResumeError(WSKMakePosixError(errno));
     }
+    WSKResponse *const rejected = validate(metadata, NO);
+    if (rejected) return rejected;
     NSUInteger active = 0;
     unsigned long long reserved = 0;
     NSArray *const names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:_directory error:&error];
@@ -950,6 +990,9 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
             continue;
         }
         NSDictionary *const manifest = [self _load:[self _sessionPath:name] error:&error];
+        if (manifest && ![WSKResumeDictionary(manifest, @"binding") isEqual:_binding]) {
+            continue;
+        }
         if (!manifest && !WSKResumeManifestIsInvalid(error)) {
             // Its declared length is unknown until storage becomes available.
             // Do not admit more bytes against an underestimated reservation.
@@ -1128,7 +1171,8 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
         }
         return nil;
     }
-    if (![WSKResumeHeader(request, @"Content-Type") isEqualToString:@"application/offset+octet-stream"]) {
+    NSString *const contentType = WSKResumeHeader(request, @"Content-Type");
+    if (!contentType || [contentType caseInsensitiveCompare:@"application/offset+octet-stream"] != NSOrderedSame) {
         return WSKResumeResponse(415);
     }
     NSString *const encoding = WSKResumeHeader(request, @"Content-Encoding");
@@ -1189,7 +1233,7 @@ static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
         if (sessionLock < 0) {
             response = error.code == ENOENT ? WSKResumeResponse(cancelling ? 204 : 404) : WSKResumeError(error);
         } else {
-            NSMutableDictionary *const manifest = [self _load:path error:&error];
+            NSMutableDictionary *const manifest = [self _loadBoundSession:path error:&error];
             if (!manifest) {
                 response = WSKResumeManifestIsInvalid(error) ? WSKResumeResponse(410) : WSKResumeError(error);
             } else if (WSKResumeNumber(manifest, @"expires").doubleValue <= NSDate.date.timeIntervalSince1970) {

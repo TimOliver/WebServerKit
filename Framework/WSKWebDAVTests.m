@@ -23,10 +23,35 @@
 
 // Test-only declarations of the commit seams. Nothing is added to the public DAV API.
 @interface WSKWebDAVServer (PUTMetadataTesting)
+- (int)_renameItemAtPath:(NSString *)source toPath:(NSString *)path swap:(BOOL)swap;
 - (BOOL)_copyDeadPropertiesAtPath:(NSString *)path toPath:(NSString *)stagingPath error:(NSError **)error;
 - (WSKResponse *)_preconditionFailureForRequest:(WSKRequest *)request atPath:(NSString *)path;
 - (BOOL)_checkFileExtensionForName:(NSString *)name resolvedName:(NSString *)resolvedName;
 - (void)_addPropertyResponseForItem:(NSString *)itemPath resource:(NSString *)resourcePath properties:(NSInteger)properties kind:(NSInteger)kind unsupported:(NSArray<NSString *> *)unsupported lockCapable:(BOOL)lockCapable xmlString:(NSMutableString *)xmlString;
+@end
+
+@interface WSKFailingRenameDAVServer : WSKWebDAVServer
+@property (atomic) int renameFailure;
+@property (atomic) int exchangeFailure;
+@end
+
+@implementation WSKFailingRenameDAVServer
+- (int)_renameItemAtPath:(NSString *)source toPath:(NSString *)path swap:(BOOL)swap {
+    int const failure = swap ? self.exchangeFailure : self.renameFailure;
+    return failure ? failure : [super _renameItemAtPath:source toPath:path swap:swap];
+}
+@end
+
+@interface WSKDAVDownloadDelegate : NSObject <WSKWebDAVServerDelegate>
+@property (nonatomic) NSMutableArray<NSString *> *paths;
+@property (nonatomic) XCTestExpectation *finished;
+@end
+
+@implementation WSKDAVDownloadDelegate
+- (void)davServer:(WSKWebDAVServer *)server didDownloadFileAtPath:(NSString *)path {
+    [self.paths addObject:path.lastPathComponent];
+    [self.finished fulfill];
+}
 @end
 
 @interface WSKSnapshotDAVServer : WSKWebDAVServer
@@ -1905,6 +1930,13 @@ static NSString *DAVCustomMetadataValue(NSString *uri, NSString *name) {
     NSString *copied = SendRawRequest(server.port, @"COPY /Coll HTTP/1.1\r\nHost: localhost\r\nDestination: /Copied\r\nOverwrite: T\r\n\r\n");
     XCTAssertTrue([copied hasPrefix:@"HTTP/1.1 403"], @"COPY of a collection must be vetted too -- it duplicates what a direct request may not read: %@", copied);
     XCTAssertFalse([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"Copied"]], @"a refused COPY must leave nothing behind");
+
+    // A shallow copy acts only on the collection, but replacing an existing
+    // destination would still delete all of that destination's children.
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"COPY /Coll HTTP/1.1\r\nHost: localhost\r\nDestination: /Shallow\r\nDepth: 0\r\n\r\n"), 201));
+    XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:[dir stringByAppendingPathComponent:@"Shallow"] error:NULL], @[]);
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"COPY /Clean HTTP/1.1\r\nHost: localhost\r\nDestination: /Coll\r\nDepth: 0\r\n\r\n"), 403));
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:[coll stringByAppendingPathComponent:@"sub/secret.pem"]], UTF8Data(@"k"));
 
     // The half that must keep working, or the fix is "refuse every collection operation".
     NSString *okMove = SendRawRequest(server.port, @"MOVE /Clean HTTP/1.1\r\nHost: localhost\r\nDestination: /CleanMoved\r\nOverwrite: T\r\n\r\n");
@@ -4082,6 +4114,138 @@ static NSString *DAVCustomMetadataValue(NSString *uri, NSString *name) {
     XCTAssertTrue(ReplyHasStatus(reply, 403), @"%@", reply);
     [server stop];
     [files removeItemAtPath:dir error:NULL];
+}
+
+- (void)testDAVFailedOverwritesKeepBytesAndPropertiesAtBothOriginalPaths {
+    NSFileManager *const fm = [NSFileManager defaultManager];
+    NSString *const dir = MakeTempDirectory();
+    NSString *const source = [dir stringByAppendingPathComponent:@"source.txt"];
+    NSString *const destination = [dir stringByAppendingPathComponent:@"f.txt"];
+    WSKFailingRenameDAVServer *const server = [[WSKFailingRenameDAVServer alloc] initWithUploadDirectory:dir];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/source.txt", @"source", @""), 201));
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/f.txt", @"original", @""), 201));
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPatch(server.port, @"<D:set><D:prop><X:n>old</X:n></D:prop></D:set>", @""), 207));
+    NSData *const metadata = DAVDeadPropertyBytes(destination);
+    XCTAssertNotNil(metadata);
+    NSString *const originalTag = DAVReplyETag(SendRawRequest(server.port, @"HEAD /f.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    XCTAssertNotNil(originalTag);
+    NSDictionary<NSNumber *, NSNumber *> *const statuses = @{@(EIO): @500, @(ENOSPC): @507, @(EACCES): @403};
+    for (NSNumber *failure in statuses) {
+        server.renameFailure = failure.intValue;
+        for (NSString *method in @[@"PUT", @"COPY", @"MOVE"]) {
+            NSString *const request = [NSString stringWithFormat:@"%@ /source.txt HTTP/1.1\r\nHost: localhost\r\nDestination: /f.txt\r\nOverwrite: T\r\n\r\n", method];
+            NSString *const reply = [method isEqualToString:@"PUT"] ? DAVMetadataPut(server.port, @"/f.txt", @"replacement", @"") : SendRawRequest(server.port, request);
+            XCTAssertTrue(ReplyHasStatus(reply, statuses[failure].integerValue), @"%@ with errno %@: %@", method, failure, reply);
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:source], UTF8Data(@"source"));
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:destination], UTF8Data(@"original"));
+            XCTAssertEqualObjects(DAVDeadPropertyBytes(destination), metadata);
+            XCTAssertEqualObjects(DAVReplyETag(SendRawRequest(server.port, @"HEAD /f.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")), originalTag);
+            XCTAssertEqualObjects([[fm contentsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)], (@[@"f.txt", @"source.txt"]));
+        }
+    }
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
+- (void)testDAVReplacingCollectionsRefusesAncestorsAndPreservesBothTreesOnExchangeFailure {
+    NSFileManager *const fm = [NSFileManager defaultManager];
+    NSString *const dir = MakeTempDirectory();
+    NSString *const child = [dir stringByAppendingPathComponent:@"parent/child"];
+    NSString *const other = [dir stringByAppendingPathComponent:@"other"];
+    NSString *const source = [child stringByAppendingPathComponent:@"source.txt"];
+    NSString *const sibling = [dir stringByAppendingPathComponent:@"parent/sibling.txt"];
+    NSString *const destination = [other stringByAppendingPathComponent:@"old.txt"];
+    XCTAssertTrue([fm createDirectoryAtPath:child withIntermediateDirectories:YES attributes:nil error:NULL]);
+    XCTAssertTrue([fm createDirectoryAtPath:other withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([UTF8Data(@"new") writeToFile:source atomically:YES]);
+    XCTAssertTrue([UTF8Data(@"unrelated") writeToFile:sibling atomically:YES]);
+    XCTAssertTrue([UTF8Data(@"prior") writeToFile:destination atomically:YES]);
+    NSArray *const original = [[fm subpathsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)];
+    WSKFailingRenameDAVServer *const server = [[WSKFailingRenameDAVServer alloc] initWithUploadDirectory:dir];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    for (NSString *method in @[@"COPY", @"MOVE"]) {
+        NSString *(^replace)(NSString *) = ^NSString *(NSString *target) {
+            NSString *const overwrite = [method isEqualToString:@"MOVE"] ? @"Overwrite: T\r\n" : @"";
+            return SendRawRequest(server.port, [NSString stringWithFormat:@"%@ /parent/child HTTP/1.1\r\nHost: localhost\r\nDestination: /%@\r\n%@\r\n", method, target, overwrite]);
+        };
+        for (NSNumber *failure in @[@0, @(EIO), @(ENOTSUP)]) {
+            server.exchangeFailure = failure.intValue;
+            NSString *const reply = replace(failure.intValue ? @"other" : @"parent");
+            XCTAssertTrue(ReplyHasStatus(reply, failure.intValue == EIO ? 500 : 403), @"%@ failed with %@", method, reply);
+            XCTAssertEqualObjects([[fm subpathsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)], original);
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:source], UTF8Data(@"new"));
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:sibling], UTF8Data(@"unrelated"));
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:destination], UTF8Data(@"prior"));
+        }
+    }
+    server.exchangeFailure = 0;
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"COPY /parent/child HTTP/1.1\r\nHost: localhost\r\nDestination: /other\r\n\r\n"), 204));
+    XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:other error:NULL], @[@"source.txt"]);
+    XCTAssertTrue([fm fileExistsAtPath:source]);
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"MOVE /parent/child HTTP/1.1\r\nHost: localhost\r\nDestination: /other\r\nOverwrite: T\r\n\r\n"), 204));
+    XCTAssertFalse([fm fileExistsAtPath:child]);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:[other stringByAppendingPathComponent:@"source.txt"]], UTF8Data(@"new"));
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:sibling], UTF8Data(@"unrelated"));
+    XCTAssertEqualObjects([[fm contentsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)], (@[@"other", @"parent"]));
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
+- (void)testDAVDownloadCallbackCountsOnlyCompletedFullAndPartialGET {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebDAVServer *const server = [self _davMetadataServerAtDirectory:dir];
+    WSKDAVDownloadDelegate *const delegate = [WSKDAVDownloadDelegate new];
+    delegate.paths = [NSMutableArray array];
+    delegate.finished = [self expectationWithDescription:@"Completed file bodies"];
+    delegate.finished.expectedFulfillmentCount = 2;
+    delegate.finished.assertForOverFulfill = YES;
+    server.delegate = delegate;
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"HEAD /known.css HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET /known.css HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\n\r\n"), 304));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET /known.css HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"stale\"\r\n\r\n"), 412));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET /known.css HTTP/1.1\r\nHost: localhost\r\nRange: bytes=200-300\r\n\r\n"), 416));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET /future HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET /known.css HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-2\r\n\r\n"), 206));
+    [self waitForExpectations:@[delegate.finished] timeout:3];
+    XCTAssertEqualObjects(delegate.paths, (@[@"future", @"known.css"]));
+    [server stop];
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:NULL];
+}
+
+- (void)testDAVLockOwnerSurvivesDiscoveryAndRefreshAndStaleConditionsDoNotReleaseTheLock {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebDAVServer *const server = [self _davMetadataServerAtDirectory:dir];
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/f.txt", @"first", @""), 201));
+    NSString *const tag = DAVReplyETag(SendRawRequest(server.port, @"HEAD /f.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    XCTAssertNotNil(tag);
+    for (NSString *owner in @[@"Alex &amp; Kim", @"before <X:team id=\"1\">Sam</X:team> and <D:href>urn:example</D:href> after"]) {
+        NSString *const body = [NSString stringWithFormat:@"<D:lockinfo xmlns:D=\"DAV:\" xmlns:X=\"urn:team\" xml:lang=\"en\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>%@</D:owner></D:lockinfo>", owner];
+        NSString *const request = [NSString stringWithFormat:@"LOCK /f.txt HTTP/1.1\r\nHost: localhost\r\nUser-Agent: WebDAVFS/3.0\r\nDepth: 0\r\nContent-Type: application/xml\r\nX-WebServerKit-LockToken: urn:uuid:OWNER\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)UTF8Data(body).length, body];
+        NSString *const locked = SendRawRequest(server.port, request);
+        XCTAssertTrue(ReplyHasStatus(locked, 200));
+        XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"PROPFIND /f.txt HTTP/1.1\r\nHost: localhost\r\nDepth: 0\r\nIf-Match: \"stale\"\r\nContent-Length: 0\r\n\r\n"), 412));
+        NSString *const find = SendRawRequest(server.port, [NSString stringWithFormat:@"PROPFIND /f.txt HTTP/1.1\r\nHost: localhost\r\nDepth: 0\r\nIf-Match: %@\r\nContent-Length: 0\r\n\r\n", tag]);
+        XCTAssertTrue(ReplyHasStatus(find, 207));
+        NSString *const refreshed = SendRawRequest(server.port, @"LOCK /f.txt HTTP/1.1\r\nHost: localhost\r\nUser-Agent: WebDAVFS/3.0\r\nIf: (<urn:uuid:OWNER>)\r\nContent-Length: 0\r\n\r\n");
+        XCTAssertTrue(ReplyHasStatus(refreshed, 200));
+        for (NSString *xml in @[locked, find, refreshed]) {
+            XCTAssertTrue([xml containsString:owner], @"%@", xml);
+            XCTAssertTrue([xml containsString:@"xml:lang=\"en\""]);
+            if ([owner containsString:@"X:team"]) {
+                XCTAssertTrue([xml containsString:@"xmlns:X=\"urn:team\""]);
+            }
+        }
+        XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"UNLOCK /f.txt HTTP/1.1\r\nHost: localhost\r\nUser-Agent: WebDAVFS/3.0\r\nLock-Token: <urn:uuid:OWNER>\r\nIf-Match: \"stale\"\r\n\r\n"), 412));
+        XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/f.txt", @"denied", @""), 423));
+        XCTAssertTrue([DAVMetadataFind(server.port) containsString:owner]);
+        NSString *const unlock = [NSString stringWithFormat:@"UNLOCK /f.txt HTTP/1.1\r\nHost: localhost\r\nUser-Agent: WebDAVFS/3.0\r\nLock-Token: <urn:uuid:OWNER>\r\nIf-Match: %@\r\n\r\n", tag];
+        XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, unlock), 204));
+    }
+    [server stop];
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:NULL];
 }
 
 - (void)testDAVFinderLocksGuardEveryMutationAndRequireMatchingToken {

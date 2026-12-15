@@ -149,7 +149,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface WSKDAVLock : NSObject
 @property (nonatomic, copy) NSString *token;
 @property (nonatomic, copy) NSString *root;
-@property (nonatomic, copy, nullable) NSString *owner;
+@property (nonatomic, copy, nullable) NSString *ownerXML;
 @property (nonatomic) NSTimeInterval expires;
 @end
 
@@ -795,24 +795,42 @@ static NSString *_StagingPathForPath(NSString *path) {
     return [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
 }
 
-// Swap the staged item into `path`, replacing whatever is already there. rename(2) does
-// that atomically, which -moveItemAtPath: cannot (it refuses an existing destination); it
-// will not replace a *non-empty directory*, so that one case still needs an explicit
-// removal first — safe here, because by then the replacement is already complete on disk.
-// `expected` is the identity the caller vetted, or NULL when the caller established that nothing
-// was there. The fallback removal below is recursive, and vetting happens ~30 lines above the
-// swap — a TOCTOU window in which a collection can arrive at the path. Comparing dev+ino makes
-// the removal refuse anything the caller did not authorise.
-- (BOOL)_replaceItemAtPath:(NSString *)path withStagedItemAtPath:(NSString *)stagingPath expecting:(nullable const struct stat *)expected error:(NSError **)error {
+static WSKErrorResponse *_ReplacementFailure(NSString *path, NSError *error) {
+    switch (error.code) {
+    case EACCES:
+    case EPERM:
+    case EROFS:
+    case EEXIST:
+    case ENOTEMPTY:
+    case ENOSYS:
+    case ENOTSUP:
+    case EXDEV:
+        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden underlyingError:error message:@"Failed replacing \"%@\"", path];
+    default:
+        return [WSKErrorResponse responseWithServerError:WSKServerErrorStatusCodeForError(error) underlyingError:error message:@"Failed replacing \"%@\"", path];
+    }
+}
+
+// Capture errno before any cleanup or Objective-C calls can change it.
+- (int)_renameItemAtPath:(NSString *)source toPath:(NSString *)path swap:(BOOL)swap {
+    const char *const from = source.fileSystemRepresentation;
+    const char *const to = path.fileSystemRepresentation;
+    int const result = swap ? renamex_np(from, to, RENAME_SWAP) : rename(from, to);
+    return result == 0 ? 0 : errno;
+}
+
+// PUT and COPY publish a completed staging item. MOVE publishes the source itself,
+// so a failed rename leaves the source in place even if the disk cannot accept writes.
+- (BOOL)_replaceItemAtPath:(NSString *)path withItemAtPath:(NSString *)source isMove:(BOOL)isMove expecting:(nullable const struct stat *)expected error:(NSError **)error {
     // With nothing vetted at the destination the swap must not replace anything: an item that
     // appeared during the window belongs to whoever created it. RENAME_EXCL fails rather than
     // clobbering, which is what lets the caller refuse and leave the newcomer alone.
     if (expected == NULL) {
-        if (renamex_np([stagingPath fileSystemRepresentation], [path fileSystemRepresentation], RENAME_EXCL) == 0) {
+        if (renamex_np([source fileSystemRepresentation], [path fileSystemRepresentation], RENAME_EXCL) == 0) {
             return YES;
         }
 
-        int const exclusiveError = errno;
+        int exclusiveError = errno;
 
         // Not every filesystem implements an exclusive rename. macOS 15's FSKit exFAT returns
         // ENOTSUP, and with no fallback that made WebDAV MOVE and COPY to any NEW name answer 403
@@ -827,7 +845,7 @@ static NSString *_StagingPathForPath(NSString *path) {
         // exists to protect gets clobbered.
         if ((exclusiveError == ENOTSUP) || (exclusiveError == ENOSYS)) {
             struct stat stagedInfo;
-            BOOL const stagedIsDirectory = (lstat([stagingPath fileSystemRepresentation], &stagedInfo) == 0) &&
+            BOOL const stagedIsDirectory = (lstat([source fileSystemRepresentation], &stagedInfo) == 0) &&
                                            ((stagedInfo.st_mode & S_IFMT) == S_IFDIR);
             BOOL reserved;
 
@@ -843,7 +861,7 @@ static NSString *_StagingPathForPath(NSString *path) {
             }
 
             if (reserved) {
-                if (rename([stagingPath fileSystemRepresentation], [path fileSystemRepresentation]) == 0) {
+                if (rename([source fileSystemRepresentation], [path fileSystemRepresentation]) == 0) {
                     return YES;
                 }
 
@@ -865,6 +883,7 @@ static NSString *_StagingPathForPath(NSString *path) {
 
                 return NO;
             }
+            exclusiveError = errno;
         }
 
         if (error) {
@@ -874,46 +893,55 @@ static NSString *_StagingPathForPath(NSString *path) {
         return NO;
     }
 
-    if (rename([stagingPath fileSystemRepresentation], [path fileSystemRepresentation]) == 0) {
-        return YES;
-    }
-
-    // rename(2) refuses here only when the destination is a non-empty directory, which means the
-    // path is no longer the item that was vetted — a plain file cannot become one in place. Verify
-    // before destroying anything.
     struct stat current;
-
-    if ((lstat([path fileSystemRepresentation], &current) != 0) ||
+    if ((lstat(path.fileSystemRepresentation, &current) != 0) ||
         (current.st_dev != expected->st_dev) || (current.st_ino != expected->st_ino)) {
         if (error) {
             *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTEMPTY userInfo:@{NSLocalizedDescriptionKey: @"The destination changed while the replacement was being built"}];
         }
-
         return NO;
     }
 
-    // The overwrite destroys the destination, so it inherits the partial-removal problem the
-    // DELETE path has — and a failed COPY/MOVE that had already gutted the destination is the
-    // worse half of it. Same atomic primitive.
-    int failure = 0;
+    int failure = [self _renameItemAtPath:source toPath:path swap:NO];
+    if (!failure) {
+        return YES;
+    }
 
-    if (!WSKRemoveItemAtPath(path, &failure)) {
-        if (error) {
-            *error = WSKMakePosixError(failure);
+    // Only a directory collision warrants an exchange. In particular, never unlink
+    // the destination to retry a failed rename on a full or failing volume.
+    if ((failure == ENOTEMPTY) || (failure == EEXIST) || (failure == EISDIR) || (failure == ENOTDIR)) {
+        struct stat incoming;
+        if ((lstat(source.fileSystemRepresentation, &incoming) == 0) &&
+            (S_ISDIR(incoming.st_mode) || S_ISDIR(expected->st_mode)) &&
+            (lstat(path.fileSystemRepresentation, &current) == 0) &&
+            (current.st_dev == expected->st_dev) && (current.st_ino == expected->st_ino)) {
+            failure = [self _renameItemAtPath:source toPath:path swap:YES];
+            if (!failure) {
+                // The old destination now occupies the source name. For COPY this
+                // is private staging space and the replacement has committed.
+                if (!isMove) {
+                    NSError *cleanupError = nil;
+                    if (![[NSFileManager defaultManager] removeItemAtPath:source error:&cleanupError]) {
+                        WSK_LOG_ERROR(@"Could not discard replaced DAV item at \"%@\": %@", source, cleanupError);
+                    }
+                    return YES;
+                }
+                // A failed atomic removal leaves both items whole. Undo the exchange
+                // so a failed MOVE also restores their original names.
+                if (WSKRemoveItemAtPath(source, &failure)) {
+                    return YES;
+                }
+                int const rollback = [self _renameItemAtPath:source toPath:path swap:YES];
+                if (rollback) {
+                    WSK_LOG_ERROR(@"Could not undo DAV exchange of \"%@\" and \"%@\": %d", source, path, rollback);
+                }
+            }
         }
-
-        return NO;
     }
-
-    if (rename([stagingPath fileSystemRepresentation], [path fileSystemRepresentation]) != 0) {
-        if (error) {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
-        }
-
-        return NO;
+    if (error) {
+        *error = WSKMakePosixError(failure);
     }
-
-    return YES;
+    return NO;
 }
 
 // A control character below 0x20 other than tab, LF and CR cannot appear in an XML 1.0
@@ -1022,8 +1050,8 @@ static NSString *_LockKey(NSString *path) {
 
 static NSString *_ActiveLockXML(WSKDAVLock *lock, NSUInteger seconds) {
     NSMutableString *const xml = [NSMutableString stringWithString:@"<D:activelock>\n<D:locktype><D:write/></D:locktype>\n<D:lockscope><D:exclusive/></D:lockscope>\n<D:depth>0</D:depth>\n"];
-    if (lock.owner) {
-        [xml appendFormat:@"<D:owner><D:href>%@</D:href></D:owner>\n", _XMLEscape(lock.owner)];
+    if (lock.ownerXML) {
+        [xml appendFormat:@"%@\n", lock.ownerXML];
     }
     [xml appendFormat:@"<D:timeout>Second-%lu</D:timeout>\n", (unsigned long)seconds];
     [xml appendFormat:@"<D:locktoken><D:href>%@</D:href></D:locktoken>\n", _XMLEscape(lock.token)];
@@ -1192,25 +1220,6 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
         return [WSKResponse response];
     }
 
-    if ([self.delegate respondsToSelector:@selector(davServer:didDownloadFileAtPath:)]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            // Re-read and re-check inside the block. The property is weak AND mutable, so the
-            // object checked above need not be the one messaged here — a host app that swaps
-            // its delegate for another LIVE object implementing a different subset of these
-            // optional methods raises unrecognized-selector, and nothing in Sources/ catches an
-            // NSException. (Setting it to nil, or letting it deallocate, was always safe: the
-            // weak read yields nil and the message is a no-op.) The strong local also removes a
-            // second weak load between this check and the send. Deliberately NOT a strong
-            // capture at check time: that would keep a delegate the host app has released alive
-            // and deliver into an object mid-teardown.
-            id<WSKWebDAVServerDelegate> const delegate = self.delegate;
-
-            if ([delegate respondsToSelector:@selector(davServer:didDownloadFileAtPath:)]) {
-                [delegate davServer:self didDownloadFileAtPath:absolutePath];
-            }
-        });
-    }
-
     // Serve as an attachment so a browser pointed at a PUT'd file (e.g. an ".html" or
     // ".svg") downloads it instead of rendering it inline as active content on our own
     // origin. WebDAV clients read the body regardless of the disposition, so this does
@@ -1218,6 +1227,19 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
     WSKFileResponse *const response = [request hasByteRange]
                                           ? [WSKFileResponse responseWithFile:absolutePath byteRange:request.byteRange isAttachment:YES ifRange:request.ifRange]
                                           : [WSKFileResponse responseWithFile:absolutePath isAttachment:YES];
+
+    if ((response.statusCode == kWSKHTTPStatusCode_OK || response.statusCode == kWSKHTTPStatusCode_PartialContent) &&
+        [self.delegate respondsToSelector:@selector(davServer:didDownloadFileAtPath:)]) {
+        response.bodyDidFinish = ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                // The delegate is weak and may have changed during the transfer.
+                id<WSKWebDAVServerDelegate> const delegate = self.delegate;
+                if ([delegate respondsToSelector:@selector(davServer:didDownloadFileAtPath:)]) {
+                    [delegate davServer:self didDownloadFileAtPath:absolutePath];
+                }
+            });
+        };
+    }
 
     // Honouring Range and ADVERTISING it are different promises, and only the base-path handler
     // made the second one. A client decides whether an interrupted transfer can be resumed by
@@ -1355,8 +1377,8 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
                     commitFailure = [WSKErrorResponse responseWithServerError:WSKServerErrorStatusCodeForError(error) underlyingError:error message:@"Failed preserving DAV properties for \"%@\"", relativePath];
                 }
 
-                if (!commitFailure && ![self _replaceItemAtPath:absolutePath withStagedItemAtPath:stagingPath expecting:(existing ? &vetted : NULL)error:&error]) {
-                    commitFailure = [WSKErrorResponse responseWithServerError:WSKServerErrorStatusCodeForError(error) underlyingError:error message:@"Failed moving uploaded file to \"%@\"", relativePath];
+                if (!commitFailure && ![self _replaceItemAtPath:absolutePath withItemAtPath:stagingPath isMove:NO expecting:(existing ? &vetted : NULL)error:&error]) {
+                    commitFailure = _ReplacementFailure(relativePath, error);
                 }
             }
         }
@@ -1848,6 +1870,12 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"Destination \"%@\" already exists", dstRelativePath];
         }
 
+        // Replacing an ancestor would also destroy the source and its siblings.
+        // Run this on both path resolutions, including after the host callback.
+        if (existing && dstIsDirectory && _PathIsInsideDirectoryOnDisk(srcAbsolutePath, dstAbsolutePath)) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Replacing an ancestor of \"%@\" is not allowed", srcRelativePath];
+        }
+
         // The SOURCE has to clear the same bar as a DELETE of it would, and for the same reason: a
         // client told it may not touch "Coll/sub/secret.pem" must not be able to relocate or
         // duplicate that file by naming its PARENT — a recursive operation doing what a direct
@@ -1857,7 +1885,8 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
         // The COST, accepted and pinned by the test: a collection holding anything outside the
         // allow-list becomes unmovable, not merely undeletable — exactly the cost already accepted
         // for DELETE, and the inconsistency was the defect.
-        if (srcIsDirectory) {
+        // Depth-zero COPY reads only the collection and its own properties.
+        if (srcIsDirectory && !shallowCopy) {
             NSString *const unvettable = [self _firstUnvettableItemAtPath:srcAbsolutePath isDirectory:YES];
 
             if (unvettable) {
@@ -1951,39 +1980,13 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
             return lockFailure;
         }
 
-        // Overwriting is only reachable when the precondition check above permitted it (MOVE
-        // needs Overwrite:T, COPY needs Overwrite!=F). Build the replacement under a staging
-        // name rather than removing the destination first: copying a tree takes as long as the
-        // tree is big, and a failure part way through the old destroy-then-create left the
-        // client with neither the old item nor a whole new one.
-        // Staged unconditionally. With `existing ? ... : nil`, a destination that looked absent made
-        // writePath the destination itself — so the cleanup below, written for "a failed tree copy
-        // leaves a partial tree behind", recursively removed whatever occupied that name by the time
-        // the copy failed (a collection another client just created; a pre-existing dangling symlink,
-        // which -fileExistsAtPath: reports as absent because it follows links).
-        //
-        // Staging always means writePath is never a path this request did not create, so the cleanup
-        // is safe by construction rather than by the caller remembering which branch it is in. The
-        // swap then decides whether replacing is allowed: `expecting` is NULL when nothing was
-        // vetted, which makes it EXCLUSIVE, so an item that appeared in the window survives and the
-        // request refuses. Staging unconditionally WITHOUT the exclusive swap is worse than the
-        // defect — it moves the destruction into the swap's fallback and answers 201.
+        // Only COPY builds a new item. Always stage it privately so cleanup can
+        // never remove a destination another writer created during the copy.
         struct stat vettedDst;
         BOOL const haveVettedDst = existing && (lstat([dstAbsolutePath fileSystemRepresentation], &vettedDst) == 0);
-        NSString *const stagingPath = _StagingPathForPath(dstAbsolutePath);
-        NSString *const writePath = stagingPath;
+        NSString *const writePath = isMove ? srcAbsolutePath : _StagingPathForPath(dstAbsolutePath);
 
-        if (isMove) {
-            if (![fileManager moveItemAtPath:srcAbsolutePath toPath:writePath error:&error]) {
-                // A full volume is not a permission problem, and 403 tells the client it is never
-                // allowed to do this rather than that there is no room for it right now.
-                if (WSKServerErrorStatusCodeForError(error) == kWSKHTTPStatusCode_InsufficientStorage) {
-                    return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InsufficientStorage underlyingError:error message:@"Failed moving \"%@\" to \"%@\"", srcRelativePath, dstRelativePath];
-                }
-
-                return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden underlyingError:error message:@"Failed moving \"%@\" to \"%@\"", srcRelativePath, dstRelativePath];
-            }
-        } else if (shallowCopy && srcIsDirectory) {
+        if (shallowCopy && srcIsDirectory) {
             // The collection without its members. Built under the same staging name and swapped in by
             // the same exclusive path as every other spelling, so the destination is replaced only if
             // it was vetted — a separate "just mkdir it" shortcut here would sidestep that.
@@ -2000,7 +2003,7 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
                 [fileManager removeItemAtPath:writePath error:NULL];
                 return [WSKErrorResponse responseWithServerError:WSKServerErrorStatusCodeForError(error) underlyingError:error message:@"Failed copying DAV properties for \"%@\"", srcRelativePath];
             }
-        } else {
+        } else if (!isMove) {
             if (![fileManager copyItemAtPath:srcAbsolutePath toPath:writePath error:&error]) {
                 [fileManager removeItemAtPath:writePath error:NULL];  // A failed tree copy leaves a partial tree behind.
 
@@ -2012,17 +2015,11 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
             }
         }
 
-        if (![self _replaceItemAtPath:dstAbsolutePath withStagedItemAtPath:stagingPath expecting:(haveVettedDst ? &vettedDst : NULL)error:&error]) {
-            // The swap is the only step that can fail with the replacement already built, so
-            // unwind it: put a MOVE's source back rather than stranding it under the staging
-            // name, and drop a COPY's staged duplicate. Either way the destination is intact.
-            if (isMove) {
-                [fileManager moveItemAtPath:stagingPath toPath:srcAbsolutePath error:NULL];
-            } else {
-                [fileManager removeItemAtPath:stagingPath error:NULL];
+        if (![self _replaceItemAtPath:dstAbsolutePath withItemAtPath:writePath isMove:isMove expecting:(haveVettedDst ? &vettedDst : NULL)error:&error]) {
+            if (!isMove) {
+                [fileManager removeItemAtPath:writePath error:NULL];
             }
-
-            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden underlyingError:error message:@"Failed replacing \"%@\"", dstRelativePath];
+            return _ReplacementFailure(dstRelativePath, error);
         }
         if (isMove) {
             [self _removeLocksAtPath:srcAbsolutePath includeRoot:YES];
@@ -2746,6 +2743,11 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Retrieving properties for \"%@\" is not allowed", relativePath];
     }
 
+    WSKResponse *const preconditionFailure = [self _preconditionFailureForRequest:request atPath:absolutePath];
+    if (preconditionFailure) {
+        return preconditionFailure;
+    }
+
     if (request.headers[@"If"]) {
         WSKResponse *const failure = [self _davConditionFailure:request path:absolutePath writes:@[]];
         if (failure) {
@@ -2857,15 +2859,17 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                                _IsDAVElement(type, "locktype") && _IsDAVElement(xmlFirstElementChild(type), "write") &&
                                [request.headers[@"Depth"] isEqualToString:@"0"];
         xmlNodePtr const owner = _XMLChildWithName(root->children, (const xmlChar *)"owner");
-        if (_IsDAVElement(owner, "owner") && _IsDAVElement(xmlFirstElementChild(owner), "href")) {
-            xmlChar *const href = xmlNodeGetContent(xmlFirstElementChild(owner));
-            if (href) {
-                lock.owner = [NSString stringWithUTF8String:(const char *)href];
-                xmlFree(href);
+        // The owner is an XML fragment, including mixed text, nested elements
+        // and namespace declarations inherited from lockinfo.
+        BOOL const hasOwner = _IsDAVElement(owner, "owner");
+        if (hasOwner) {
+            NSData *const ownerXML = _PropertyXML(owner);
+            if (ownerXML) {
+                lock.ownerXML = [[NSString alloc] initWithData:ownerXML encoding:NSUTF8StringEncoding];
             }
         }
         xmlFreeDoc(document);
-        if (!supported || lock.owner.length > 4096) {
+        if (!supported || (hasOwner && !lock.ownerXML) || lock.ownerXML.length > 4096) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Unsupported DAV lock"];
         }
         lock.token = [@"urn:uuid:" stringByAppendingString:NSUUID.UUID.UUIDString];
@@ -2916,7 +2920,7 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                 return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"No lock to refresh"];
             }
             lock.token = previous.token;
-            lock.owner = previous.owner;
+            lock.ownerXML = previous.ownerXML;
             lock.root = previous.root;
         } else if (previous) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Locked message:@"Already locked"];
@@ -2963,7 +2967,10 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
         if (!lock || ![token isEqualToString:[NSString stringWithFormat:@"<%@>", lock.token]]) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Conflict message:@"Lock token does not match"];
         }
-        WSKResponse *const failure = [self _davConditionFailure:request path:path writes:@[]];
+        WSKResponse *failure = [self _preconditionFailureForRequest:request atPath:path];
+        if (!failure) {
+            failure = [self _davConditionFailure:request path:path writes:@[]];
+        }
         if (failure) {
             return failure;
         }

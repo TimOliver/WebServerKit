@@ -707,11 +707,84 @@
     [fm removeItemAtPath:dir error:NULL];
 }
 
-// The base-path handler resolves the requested directory and enforces containment on the result,
-// then appended the caller's indexFilename to it and served that WITHOUT resolving again — so a
-// name containing a separator or ".." escaped the served root, since -attributesOfItemAtPath:
-// follows intermediate components and WSKFileResponse's O_NOFOLLOW guards only the final one.
-// Host-app configuration rather than client input, but the header states the guarantee flatly.
+- (void)testDirectoryRedirectsPreserveTheQueryAndServeChildLinks {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    NSString *const child = [root stringByAppendingPathComponent:@"Docs"];
+    XCTAssertTrue([fm createDirectoryAtPath:child withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([UTF8Data(@"parent") writeToFile:[root stringByAppendingPathComponent:@"data.txt"] atomically:YES]);
+    XCTAssertTrue([UTF8Data(@"child") writeToFile:[child stringByAppendingPathComponent:@"data.txt"] atomically:YES]);
+    XCTAssertTrue([UTF8Data(@"<a href=\"data.txt\">child</a>") writeToFile:[child stringByAppendingPathComponent:@"index.html"] atomically:YES]);
+    XCTAssertTrue([fm createSymbolicLinkAtPath:[child stringByAppendingPathComponent:@"alias.txt"] withDestinationPath:@"../data.txt" error:NULL]);
+    for (NSString *index in @[@"missing.html", @"index.html"]) {
+        WSKWebServer *const server = [[WSKWebServer alloc] init];
+        [server addGETHandlerForBasePath:@"/Files/" directoryPath:root indexFilename:index cacheAge:0 allowRangeRequests:YES];
+        NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        for (NSString *method in @[@"GET", @"HEAD"]) {
+            for (NSString *path in @[@"/Files", @"/files/Docs"]) {
+                NSString *const request = [NSString stringWithFormat:@"%@ %@?q=a%%2Bb HTTP/1.1\r\nHost: localhost\r\n\r\n", method, path];
+                NSString *const reply = SendRawRequest(server.port, request);
+                XCTAssertTrue(ReplyHasStatus(reply, 307), @"%@", reply);
+                NSString *const location = [NSString stringWithFormat:@"Location: %@/?q=a%%2Bb\r\n", path];
+                XCTAssertTrue([reply containsString:location], @"%@", reply);
+                if ([method isEqualToString:@"HEAD"]) {
+                    XCTAssertTrue([reply hasSuffix:@"\r\n\r\n"]);
+                }
+            }
+        }
+        NSString *const page = SendRawRequest(server.port, @"GET /files/Docs/ HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        XCTAssertTrue([page containsString:@"href=\"data.txt\""], @"%@", page);
+        if ([index isEqualToString:@"missing.html"]) {
+            XCTAssertTrue([page containsString:@"alias.txt"]);
+        }
+        XCTAssertTrue([SendRawRequest(server.port, @"GET /files/Docs/data.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") hasSuffix:@"child"]);
+        XCTAssertTrue([SendRawRequest(server.port, @"GET /files/Docs/alias.txt HTTP/1.1\r\nHost: localhost\r\n\r\n") hasSuffix:@"parent"]);
+        XCTAssertFalse(ReplyHasStatus(SendRawRequest(server.port, @"GET /filesSibling/data.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200));
+        [server stop];
+    }
+    [fm removeItemAtPath:root error:NULL];
+}
+
+- (void)testEquivalentBasePathSpellingsPreserveTheEntireFilename {
+    NSString *const root = MakeTempDirectory();
+    XCTAssertTrue([UTF8Data(@"wanted") writeToFile:[root stringByAppendingPathComponent:@"data.txt"] atomically:YES]);
+    XCTAssertTrue([UTF8Data(@"other") writeToFile:[root stringByAppendingPathComponent:@"ata.txt"] atomically:YES]);
+    for (NSString *mount in @[@"/caf\u00e9/", @"/cafe\u0301/"]) {
+        WSKWebServer *const server = [[WSKWebServer alloc] init];
+        [server addGETHandlerForBasePath:mount directoryPath:root indexFilename:nil cacheAge:0 allowRangeRequests:YES];
+        NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        for (NSString *prefix in @[@"/caf%C3%A9/", @"/cafe%CC%81/"]) {
+            NSString *const listing = SendRawRequest(server.port, [NSString stringWithFormat:@"GET %@ HTTP/1.1\r\nHost: localhost\r\n\r\n", prefix]);
+            XCTAssertTrue([listing containsString:@"data.txt"]);
+            NSString *const file = SendRawRequest(server.port, [NSString stringWithFormat:@"GET %@data.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", prefix]);
+            XCTAssertTrue([file hasSuffix:@"wanted"], @"%@", file);
+        }
+        [server stop];
+    }
+    [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+}
+
+- (void)testSingleFileHandlerTracksTemporaryAbsence {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    NSString *const file = [root stringByAppendingPathComponent:@"item"];
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    XCTAssertTrue([UTF8Data(@"before") writeToFile:file atomically:YES]);
+    [server addGETHandlerForPath:@"/single" filePath:file isAttachment:NO cacheAge:0 allowRangeRequests:YES];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *const request = @"GET /single HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    XCTAssertTrue([SendRawRequest(server.port, request) hasSuffix:@"before"]);
+    XCTAssertTrue([fm removeItemAtPath:file error:NULL]);
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, request), 404));
+    XCTAssertTrue([UTF8Data(@"after") writeToFile:file atomically:YES]);
+    XCTAssertTrue([SendRawRequest(server.port, request) hasSuffix:@"after"]);
+    [server stop];
+    [fm removeItemAtPath:root error:NULL];
+}
+
 - (void)testIndexAndDirectFileShareVisibilityRangeAndCachePolicy {
     NSString *const root = MakeTempDirectory();
     NSFileManager *const fm = [NSFileManager defaultManager];
@@ -744,6 +817,11 @@
     [fm removeItemAtPath:root error:NULL];
 }
 
+// The base-path handler resolves the requested directory and enforces containment on the result,
+// then appended the caller's indexFilename to it and served that WITHOUT resolving again — so a
+// name containing a separator or ".." escaped the served root, since -attributesOfItemAtPath:
+// follows intermediate components and WSKFileResponse's O_NOFOLLOW guards only the final one.
+// Host-app configuration rather than client input, but the header states the guarantee flatly.
 - (void)testIndexFilenameCannotEscapeTheServedDirectory {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *root = MakeTempDirectory();

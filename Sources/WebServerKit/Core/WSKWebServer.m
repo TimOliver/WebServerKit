@@ -1284,6 +1284,7 @@ static inline NSString *_EncodeBase64(NSString *string) {
         }
     }
 
+    [self listenerRunningDidChange:YES];
     dispatch_resume(_source4);
     dispatch_resume(_source6);
     WSK_LOG_INFO(@"%@ started on port %i and reachable at %@", [self class], (int)_port, [self _serverURL]);  // Not self.serverURL: that re-enters _stateQueue and would deadlock.
@@ -1310,12 +1311,18 @@ static inline NSString *_EncodeBase64(NSString *string) {
     return YES;
 }
 
+- (void)listenerRunningDidChange:(BOOL)running {
+    // Subclasses can attach resources to the actual listener lifetime, including
+    // deferred binding and automatic foreground/background transitions.
+}
+
 // Must run on _stateQueue (see the ivar comment). The dispatch_group_wait below is only
 // safe because the cancel handlers run on a global queue and touch neither this queue nor
 // the main queue.
 - (void)_stop {
     WSK_DCHECK(_source4 != NULL);
     [_listenerRun revoke];
+    [self listenerRunningDidChange:NO];
     _bonjourAttempt = nil;  // Invalidate queued notifications and CF callbacks before cancellation.
 
     if (_dnsService) {
@@ -1573,19 +1580,26 @@ static inline NSString *_EncodeBase64(NSString *string) {
     __block BOOL success = NO;
     __block NSError *startError = nil;
 
-    // Sample the application state on the caller's thread, not inside the _stateQueue block
-    // below: UIApplication is main-thread-only and _stateQueue always runs on a worker
-    // thread. Callers are expected to start the server from the main thread, which is where
-    // this was read before the lifecycle funnel existed.
+    dispatch_block_t const start = ^{
 #if TARGET_OS_IPHONE
-    BOOL inBackground = ([[UIApplication sharedApplication] applicationState] == UIApplicationStateBackground);
+        BOOL const inBackground = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
 #else
-    BOOL const inBackground = NO;
+        BOOL const inBackground = NO;
 #endif
-
-    dispatch_sync(_stateQueue, ^{
-        success = [self _startWithOptions:options inBackground:inBackground error:&startError];
-    });
+        dispatch_sync(self->_stateQueue, ^{
+            success = [self _startWithOptions:options inBackground:inBackground error:&startError];
+        });
+    };
+#if TARGET_OS_IPHONE
+    // Sample UIKit and register for lifecycle changes in the same main-queue
+    // turn. Enter the main queue before acquiring any server or listener lock.
+    if (!NSThread.isMainThread) {
+        dispatch_sync(dispatch_get_main_queue(), start);
+    } else
+#endif
+    {
+        start();
+    }
 
     if (!success && error) {
         *error = startError;
@@ -1948,13 +1962,14 @@ static NSString *_IPv4AddressForInterface(unsigned int index) {
                          path:path
                  requestClass:[WSKRequest class]
                  processBlock:^WSKResponse *(WSKRequest *request) {
-                     WSKResponse *response = nil;
-
+                     int openError = 0;
+                     NSRange const range = allowRangeRequests ? request.byteRange : NSMakeRange(NSUIntegerMax, 0);
+                     WSKResponse *const response = [[WSKFileResponse alloc] initWithFile:filePath byteRange:range isAttachment:isAttachment ifRange:request.ifRange mimeTypeOverrides:nil openError:&openError];
+                     if (!response && (openError == ENOENT || openError == ENOTDIR)) {
+                         return [WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_NotFound];
+                     }
                      if (allowRangeRequests) {
-                         response = [WSKFileResponse responseWithFile:filePath byteRange:request.byteRange isAttachment:isAttachment ifRange:request.ifRange];
                          [response setValue:@"bytes" forAdditionalHeader:@"Accept-Ranges"];
-                     } else {
-                         response = [WSKFileResponse responseWithFile:filePath isAttachment:isAttachment];
                      }
 
                      response.cacheControlMaxAge = cacheAge;
@@ -1972,7 +1987,7 @@ static NSString *_EscapeHTMLString(NSString *string) {
     return escaped;
 }
 
-- (WSKResponse *)_responseWithContentsOfDirectory:(NSString *)path includingHiddenItems:(BOOL)includeHiddenItems {
+- (WSKResponse *)_responseWithContentsOfDirectory:(NSString *)path root:(NSString *)root includingHiddenItems:(BOOL)includeHiddenItems {
     NSArray *const contents = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:path error:NULL] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
 
     if (contents == nil) {
@@ -1992,7 +2007,7 @@ static NSString *_EscapeHTMLString(NSString *string) {
             // Classified by what a symlink points at, so the index describes what is actually
             // served. A link out of the served root, or a dangling one, classifies as nothing
             // and stays unlisted, because that is what the handler would refuse.
-            NSString *const type = WSKServableFileTypeAtPath([path stringByAppendingPathComponent:entry], path, includeHiddenItems, NULL, NULL);
+            NSString *const type = WSKServableFileTypeAtPath([path stringByAppendingPathComponent:entry], root, includeHiddenItems, NULL, NULL);
 
             // Any process can delete the entry between the directory read above and this
             // stat, so a missing type is an ordinary race, not a logic error to assert on.
@@ -2048,9 +2063,7 @@ static NSString *_EscapeHTMLString(NSString *string) {
         basePath = [@"/" stringByAppendingString:basePath];
     }
 
-    if (![basePath hasSuffix:@"/"]) {
-        basePath = [basePath stringByAppendingString:@"/"];
-    }
+    NSString *const mount = [basePath hasSuffix:@"/"] ? [basePath substringToIndex:basePath.length - 1] : [basePath copy];
 
     {
         WSKWebServer *__unsafe_unretained server = self;
@@ -2060,15 +2073,26 @@ static NSString *_EscapeHTMLString(NSString *string) {
                     return nil;
                 }
 
-                if (![urlPath hasPrefix:basePath]) {
+                // The matched prefix can use a different number of UTF-16 code units
+                // from the registered spelling. Leave the filename itself untouched.
+                NSRange const prefix = mount.length ? [urlPath rangeOfString:mount options:(NSAnchoredSearch | NSCaseInsensitiveSearch)] : NSMakeRange(0, 0);
+                if (prefix.location == NSNotFound) {
                     return nil;
                 }
-
-                return [[WSKRequest alloc] initWithMethod:requestMethod url:requestURL headers:requestHeaders path:urlPath query:urlQuery];
+                NSUInteger offset = NSMaxRange(prefix);
+                if (offset < urlPath.length) {
+                    if ([urlPath characterAtIndex:offset] != '/') {
+                        return nil;
+                    }
+                    offset++;
+                }
+                WSKRequest *const request = [[WSKRequest alloc] initWithMethod:requestMethod url:requestURL headers:requestHeaders path:urlPath query:urlQuery];
+                [request setAttribute:[urlPath substringFromIndex:offset] forKey:@"WSKRelativeFilePath"];
+                return request;
             }
             processBlock:^WSKResponse *(WSKRequest *request) {
                 WSKResponse *response = nil;
-                NSString *const requestedRelativePath = [request.path substringFromIndex:basePath.length];
+                NSString *const requestedRelativePath = [request attributeForKey:@"WSKRelativeFilePath"];
 
                 // Truncating at a NUL and then serving the prefix means answering a request the
                 // client did not make: "/build.ipa\0.txt" served build.ipa, which is the very
@@ -2148,6 +2172,19 @@ static NSString *_EscapeHTMLString(NSString *string) {
 
                 if (fileType) {
                     if ([fileType isEqualToString:NSFileTypeDirectory]) {
+                        // Relative links in both generated listings and index files
+                        // must resolve inside the directory. Keep the original query.
+                        if (![request.path hasSuffix:@"/"]) {
+                            NSURLComponents *const target = [[NSURLComponents alloc] init];
+                            target.path = [request.path stringByAppendingString:@"/"];
+                            target.percentEncodedQuery = [NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:NO].percentEncodedQuery;
+                            NSURL *const location = target.URL;
+                            if (!location || location.host) {
+                                return [WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_BadRequest];
+                            }
+                            return [WSKResponse responseWithRedirect:location permanent:NO];
+                        }
+
                         NSString *indexPath = nil;
                         BOOL visible = indexFilename.length > 0;
                         if (!allowHiddenItems) {
@@ -2162,7 +2199,7 @@ static NSString *_EscapeHTMLString(NSString *string) {
                             filePath = indexPath;
                             fileType = NSFileTypeRegular;
                         } else {
-                            response = [server _responseWithContentsOfDirectory:filePath includingHiddenItems:allowHiddenItems];
+                            response = [server _responseWithContentsOfDirectory:filePath root:directoryPath includingHiddenItems:allowHiddenItems];
                         }
                     }
                     if ([fileType isEqualToString:NSFileTypeRegular]) {

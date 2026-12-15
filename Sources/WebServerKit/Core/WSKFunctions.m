@@ -219,45 +219,58 @@ NSString *WSKExtractHeaderValueParameter(NSString *value, NSString *name) {
         return nil;
     }
 
-    // The parameter name must match at a token boundary: a plain substring search finds
-    // "name=" inside "filename=" and "nonce=" inside "cnonce=", returning the wrong
-    // parameter whenever the client orders them that way — which RFC 2617 clients sending
-    // "qop"/"cnonce" do routinely, and which a multipart body may choose freely.
-    NSCharacterSet *const boundaryCharacters = [NSCharacterSet characterSetWithCharactersInString:@" \t;,"];
+    NSCharacterSet *const separators = [NSCharacterSet characterSetWithCharactersInString:@" \t;,"];
     NSString *const token = [name stringByAppendingString:@"="];
-    NSUInteger searchLocation = 0;
-
-    while (searchLocation < value.length) {
-        NSRange found = [value rangeOfString:token
-                                     options:(NSCaseInsensitiveSearch | NSLiteralSearch)  // Case-insensitive; literal so a combining mark can't hide the token
-                                       range:NSMakeRange(searchLocation, value.length - searchLocation)];
-
-        if (found.location == NSNotFound) {
-            return nil;
-        }
-
-        if ((found.location == 0) || [boundaryCharacters characterIsMember:[value characterAtIndex:(found.location - 1)]]) {
-            NSScanner *const scanner = [[NSScanner alloc] initWithString:value];
-            [scanner setScanLocation:(found.location + found.length)];
-            NSString *parameter = nil;
-
-            if ([scanner scanString:@"\"" intoString:NULL]) {
-                [scanner scanUpToString:@"\"" intoString:&parameter];
-            } else {
-                // Unquoted values end at whitespace or ";" — deliberately NOT at ",":
-                // RFC 2046 allows a comma in a multipart boundary, so terminating there
-                // truncates "boundary=ab,cd" to "ab". The comma still delimits when
-                // *preceding* a name (see boundaryCharacters), which is all the
-                // comma-separated Authorization parameters need.
-                [scanner scanUpToCharactersFromSet:[NSCharacterSet characterSetWithCharactersInString:@" \t;"] intoString:&parameter];
+    NSUInteger const length = value.length;
+    NSUInteger offset = 0;
+    while (offset < length) {
+        BOOL const match = (offset == 0 || [separators characterIsMember:[value characterAtIndex:offset - 1]]) &&
+                           token.length <= length - offset &&
+                           [value compare:token
+                                  options:(NSLiteralSearch | NSCaseInsensitiveSearch)
+                                    range:NSMakeRange(offset, token.length)] == NSOrderedSame;
+        if (match) {
+            offset += token.length;
+            while (offset < length && ([value characterAtIndex:offset] == ' ' || [value characterAtIndex:offset] == '\t')) {
+                offset++;
             }
-
-            return parameter;
+            if (offset == length) {
+                return nil;
+            }
+            if ([value characterAtIndex:offset] != '"') {
+                // Preserve commas in unquoted multipart boundaries (RFC 2046).
+                NSCharacterSet *const end = [name caseInsensitiveCompare:@"boundary"] == NSOrderedSame ? [NSCharacterSet characterSetWithCharactersInString:@" \t;"] : separators;
+                NSUInteger const start = offset;
+                while (offset < length && ![end characterIsMember:[value characterAtIndex:offset]]) {
+                    offset++;
+                }
+                return offset > start ? [value substringWithRange:NSMakeRange(start, offset - start)] : nil;
+            }
         }
 
-        searchLocation = found.location + found.length;
+        // Skip entire quoted strings even for other parameters. A filename may
+        // itself contain a semicolon, a quoted-pair, or the text " name=".
+        if ([value characterAtIndex:offset++] == '"') {
+            NSMutableString *const quoted = match ? [NSMutableString string] : nil;
+            NSUInteger start = offset;
+            while (offset < length) {
+                unichar const c = [value characterAtIndex:offset++];
+                if (c == '"') {
+                    if (match) {
+                        [quoted appendString:[value substringWithRange:NSMakeRange(start, offset - start - 1)]];
+                        return quoted.length ? quoted : nil;
+                    }
+                    break;
+                }
+                if (c == '\\' && offset < length) {
+                    if (match) {
+                        [quoted appendString:[value substringWithRange:NSMakeRange(start, offset - start - 1)]];
+                    }
+                    start = offset++;
+                }
+            }
+        }
     }
-
     return nil;
 }
 
@@ -411,45 +424,83 @@ NSString *WSKUnescapeURLString(NSString *string) {
     return [string stringByRemovingPercentEncoding];
 }
 
-NSDictionary<NSString *, NSString *> *WSKParseURLEncodedForm(NSString *form) {
-    NSMutableDictionary *const parameters = [NSMutableDictionary dictionary];
-    NSUInteger const length = form.length;
-    NSUInteger offset = 0;
+static int _HexDigit(uint8_t c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    return -1;
+}
 
-    while (offset < length) {
-        // Bound the field BEFORE looking for '=': a flag must not consume the
-        // next field's key. Walk forward without allocating an array of fields.
-        NSRange const separator = [form rangeOfString:@"&" options:NSLiteralSearch range:NSMakeRange(offset, length - offset)];
-        NSUInteger const end = (separator.location == NSNotFound) ? length : separator.location;
-        NSRange const field = NSMakeRange(offset, end - offset);
-        offset = (separator.location == NSNotFound) ? length : NSMaxRange(separator);
-        if (field.length == 0) {
-            continue;
+static NSString *_DecodeFormComponent(const uint8_t *bytes, NSUInteger length, NSStringEncoding encoding) {
+    if (length == 0) {
+        return @"";
+    }
+    if (!memchr(bytes, '%', length) && !memchr(bytes, '+', length)) {
+        return [[NSString alloc] initWithBytes:bytes length:length encoding:encoding];
+    }
+    NSMutableData *const data = [NSMutableData dataWithLength:length];
+    uint8_t *const decoded = data.mutableBytes;
+    NSUInteger count = 0;
+    for (NSUInteger i = 0; i < length; i++) {
+        uint8_t c = bytes[i];
+        if (c == '%') {
+            if (length - i < 3) {
+                return nil;
+            }
+            int const high = _HexDigit(bytes[i + 1]);
+            int const low = _HexDigit(bytes[i + 2]);
+            if (high < 0 || low < 0) {
+                return nil;
+            }
+            c = (uint8_t)((high << 4) | low);
+            i += 2;
+        } else if (c == '+') {
+            c = ' ';
         }
+        decoded[count++] = c;
+    }
+    data.length = count;
+    return [[NSString alloc] initWithData:data encoding:encoding];
+}
 
-        // Only the first literal '=' separates name and value. An absent '='
-        // means an empty value; an initial '=' means an empty name.
-        NSRange const equals = [form rangeOfString:@"=" options:NSLiteralSearch range:field];
-        NSUInteger const keyEnd = (equals.location == NSNotFound) ? end : equals.location;
-        NSUInteger const valueStart = (equals.location == NSNotFound) ? end : NSMaxRange(equals);
-        NSString *key = [form substringWithRange:NSMakeRange(field.location, keyEnd - field.location)];
-        NSString *value = [form substringWithRange:NSMakeRange(valueStart, end - valueStart)];
-
-        key = [key stringByReplacingOccurrencesOfString:@"+" withString:@" " options:NSLiteralSearch range:NSMakeRange(0, key.length)];
-        NSString *const unescapedKey = WSKUnescapeURLString(key);
-        value = [value stringByReplacingOccurrencesOfString:@"+" withString:@" " options:NSLiteralSearch range:NSMakeRange(0, value.length)];
-        NSString *const unescapedValue = WSKUnescapeURLString(value);
-
-        if (unescapedKey && unescapedValue) {
-            [parameters setObject:unescapedValue forKey:unescapedKey];
-        } else {
-            // -stringByRemovingPercentEncoding returns nil for an invalid escape or a
-            // sequence that is not valid UTF-8 ("?a=%FF"), which is ordinary remote input
-            // rather than an unreachable state: drop the pair instead of aborting in debug.
-            WSK_LOG_WARNING(@"Failed parsing URL encoded form for key \"%@\" and value \"%@\"", key, value);
+NSDictionary<NSString *, NSString *> *WSKParseURLEncodedFormData(NSData *data, NSStringEncoding encoding) {
+    NSMutableDictionary *const parameters = [NSMutableDictionary dictionary];
+    const uint8_t *const bytes = data.bytes;
+    NSUInteger const length = data.length;
+    NSUInteger offset = 0;
+    while (offset < length) {
+        @autoreleasepool {
+            // Only literal separators count. Decode the octets of each component
+            // before interpreting its charset, so %E9 can represent a Latin-1 é.
+            const uint8_t *const start = bytes + offset;
+            const uint8_t *const separator = memchr(start, '&', length - offset);
+            const uint8_t *const end = separator ? separator : bytes + length;
+            offset = (NSUInteger)(end - bytes) + 1;
+            if (start == end) {
+                continue;
+            }
+            const uint8_t *const firstEquals = memchr(start, '=', (NSUInteger)(end - start));
+            const uint8_t *const equals = firstEquals ? firstEquals : end;
+            const uint8_t *const value = equals < end ? equals + 1 : end;
+            NSString *const key = _DecodeFormComponent(start, (NSUInteger)(equals - start), encoding);
+            NSString *const decoded = _DecodeFormComponent(value, (NSUInteger)(end - value), encoding);
+            if (key && decoded) {
+                parameters[key] = decoded;
+            }
         }
     }
     return parameters;
+}
+
+NSDictionary<NSString *, NSString *> *WSKParseURLEncodedForm(NSString *form) {
+    NSData *const data = [form dataUsingEncoding:NSUTF8StringEncoding];
+    return data ? WSKParseURLEncodedFormData(data, NSUTF8StringEncoding) : @{};
 }
 
 NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL includeService) {

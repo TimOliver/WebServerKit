@@ -44,7 +44,8 @@ NS_ASSUME_NONNULL_BEGIN
 @optional
 
 /**
- *  This method is called whenever a file has been downloaded.
+ *  Called after the server finishes writing a file or requested byte range.
+ *  HEAD, conditional responses without a body and failed transfers are excluded.
  */
 - (void)webUploader:(WSKWebUploader *)uploader didDownloadFileAtPath:(NSString *)path;
 

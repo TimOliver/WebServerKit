@@ -43,8 +43,7 @@
     }
 
     NSString *const charset = WSKExtractHeaderValueParameter(self.contentType, @"charset");
-    NSString *const string = [[NSString alloc] initWithData:self.data encoding:WSKStringEncodingFromCharset(charset)];
-    _arguments = WSKParseURLEncodedForm(string);
+    _arguments = WSKParseURLEncodedFormData(self.data, WSKStringEncodingFromCharset(charset));
     return YES;
 }
 

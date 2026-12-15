@@ -7,8 +7,16 @@ with SHA-256 to identify it again when the user selects it after a reload.
 The implementation works on ordinary HTTP LAN pages without Web Crypto or persistent
 filesystem-access permissions. Hashing and upload reads use bounded slices.
 
+Select or drop individual files after the folder listing loads. A drop containing
+a folder is rejected as a whole before enumeration, including any loose files in
+the same drop. The uploader keeps the destination selected at the start of each
+upload, even if you open a different folder during hashing or transfer.
+
 A disconnected browser waits and queries the server's confirmed offset before
 sending more data. It never treats bytes handed to the network as saved bytes.
+Each PATCH allows 30 seconds without forward progress while sending the body,
+then a separate 30 seconds for the response. A stalled transfer follows the
+same offset check as a lost connection.
 Repeated failures back off to 30 seconds and eventually show Retry. The browser
 retries when other requests temporarily occupy the staging budget. Authentication,
 permission, and file size errors pause for user action. A definitive refusal of
@@ -100,8 +108,11 @@ confirm that publication already completed.
 
 HEAD can confirm a published empty file by its receipt or by the journaled
 file identity. If publication is still pending, HEAD returns 409 without an
-offset and leaves the journal intact. Retry the original POST or send a valid
-zero-byte PATCH to finish publication under the current destination policy.
+offset and leaves the journal intact. The browser follows an uncertain empty
+POST with HEAD and uses a zero-byte PATCH to finish a pending session. If the
+receipt is missing or expired, the browser asks you to check the destination
+before selecting the file again. Repeating POST after expiry can publish a
+second file because the server has forgotten the key.
 Offset 0 with length 0 always means the empty file was published.
 
 Once the store has opened and checked a fully received PATCH body, it removes the
@@ -138,7 +149,10 @@ requiring disk-image support; the ordinary test gate does not mount a volume.
 The protocol does not promise durability across power loss or storage failure.
 
 Limits are 8 GiB per file, 32 unfinished sessions and 32 GiB of their declared
-lengths per store. A lower `WSKOption_MaxUploadSize` also caps the declared
+lengths for the current share identity in the chosen store. Replacing a share
+folder at the same path leaves the previous folder's valid records isolated
+until expiry. Malformed records still count against admission limits.
+A lower `WSKOption_MaxUploadSize` also caps the declared
 file length and is reflected in `Tus-Max-Size`. The store retains 128 completion receipts, with a bounded
 transient allowance for concurrent completions awaiting exclusive cleanup. The
 oldest completed receipts can be evicted. Final publication also needs space for its staging copy.
@@ -184,7 +198,9 @@ of the uploader. No cross-origin upload API is enabled.
 
 `node Scripts/test_resumable_upload.js` compares the incremental hash with Node's
 crypto implementation and exercises the client state machine with controlled
-transport outcomes. It is included in `Run-Tests.sh`, together with the native
+transport outcomes, including slow progress, body and response stalls, and
+lost empty-file acknowledgements with retained or expired receipts.
+It is included in `Run-Tests.sh`, together with the native
 session/publication tests.
 
 The browser integration driver uses a newly launched headless Chrome, a local
@@ -193,6 +209,10 @@ stable browser origin while the owned host process is restarted. Run it with the
 built host and test-only temporary-directory library; see `browser-probe.mjs --help`.
 It also checks discarding saved progress after a reload and completing two
 competing uploads under a 512 KiB staging limit after a temporary 503 response.
+The browser cases cover mixed folder drops, delayed directory listings, rename
+and move controls, and navigation while an upload completes. On origins with
+Web Locks and BroadcastChannel, a second tab checks its own folder after the
+shared event stream reconnects.
 It requires the `playwright` Node module and macOS Google Chrome. Set
 `WSK_PLAYWRIGHT_MODULE` to use a separately installed module, or
 `WSK_CHROME_EXECUTABLE` to select another Chromium executable.

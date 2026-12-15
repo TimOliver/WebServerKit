@@ -239,6 +239,30 @@
     XCTAssertEqual(callCount, (NSUInteger)1);
 }
 
+- (void)testLiveUpdatesFollowListenerTransitionsAndSurviveDuplicateStart {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebUploader *const server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    for (NSUInteger round = 0; round < 2; round++) {
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        NSUInteger const port = server.port;
+        XCTAssertFalse([server startWithOptions:options error:NULL]);
+        XCTAssertEqual(server.port, port);
+        NSString *const request = [NSString stringWithFormat:@"GET /events HTTP/1.1\r\nHost: localhost:%lu\r\nAccept: text/event-stream\r\nSec-Fetch-Dest: empty\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Site: same-origin\r\n\r\n", (unsigned long)port];
+        NSString *const marker = @"retry: 3000\n\n";
+        XCTAssertTrue([SendRawRequestUntilMarker(port, request, marker, 5.0) containsString:marker]);
+        XCTAssertEqualObjects([server valueForKey:@"filePresenterRegistered"], @YES);
+        XCTAssertEqualObjects([server valueForKey:@"heartbeatSuspended"], @NO);
+        server.serverSentEventsEnabled = NO;
+        XCTAssertEqualObjects([server valueForKey:@"filePresenterRegistered"], @NO);
+        server.serverSentEventsEnabled = YES;
+        XCTAssertTrue([SendRawRequestUntilMarker(port, request, marker, 5.0) containsString:marker]);
+        [server stop];
+        XCTAssertEqualObjects([server valueForKey:@"filePresenterRegistered"], @NO);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+}
+
 // Stopping the uploader while an SSE client is connected must actively end that
 // connection (via the channel close sentinel). Previously the channels were just
 // dropped from the registry, leaving the connection parked forever — leaking the

@@ -14,7 +14,8 @@ NSString *_Nullable WSKResumableStagingDirectory(NSString *uploadRoot, BOOL crea
 @interface WSKResumableFileRequest : WSKFileRequest
 @end
 
-typedef WSKResponse *_Nullable (^WSKResumableUploadValidationBlock)(NSDictionary<NSString *, NSString *> *metadata);
+// Completed receipts still need authorization, but no longer require a writable destination.
+typedef WSKResponse *_Nullable (^WSKResumableUploadValidationBlock)(NSDictionary<NSString *, NSString *> *metadata, BOOL completed);
 
 // Persist this record BEFORE the atomic rename. Recovery only recognizes or
 // removes a file whose device and inode still match the recorded staging file.

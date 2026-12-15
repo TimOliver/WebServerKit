@@ -95,7 +95,7 @@ class Server {
   }
 }
 
-function browser(server, storage = new Storage(), intercept) {
+function browser(server, storage = new Storage(), intercept, timing) {
   let clock = 0, nextId = 0, active = 0, maximum = 0;
   const timers = new Map();
   const states = [], errors = [], done = [];
@@ -118,6 +118,7 @@ function browser(server, storage = new Storage(), intercept) {
       active++;
       maximum = Math.max(maximum, active);
       const request = { method: this.method, url: this.url, headers: this.headers, body };
+      const delay = timing && timing(this, request, schedule);
       this.timer = schedule(() => {
         if (!this.live) return;
         const response = intercept ? intercept(request, server) : server.respond(request);
@@ -126,7 +127,7 @@ function browser(server, storage = new Storage(), intercept) {
         this.live = false;
         active--;
         if (response.status === 0) this.onerror(); else this.onload();
-      }, 1);
+      }, delay || 1);
     }
     abort() { if (this.live) { this.live = false; active--; timers.delete(this.timer); if (this.onabort) this.onabort(); } }
   }
@@ -198,6 +199,37 @@ for (const lostMethod of ['POST', 'PATCH']) {
   assert.deepEqual(patchOffsets, [0, CHUNK, CHUNK * 2]);
   if (lostMethod === 'PATCH') assert.ok(server.requests.some(r => r.method === 'HEAD'));
   assert.equal(b.active, 0);
+}
+
+// A slow body and a slow response each have their own inactivity window.
+// Repeated notifications of the same byte count cannot keep a stall alive.
+for (const mode of ['slow', 'body stall', 'response stall']) {
+  const server = new Server();
+  const sent = [];
+  const b = browser(server, undefined, undefined, (xhr, request, schedule) => {
+    sent.push(request.method);
+    if (request.method !== 'PATCH' || sent.length > 2) return;
+    assert.ok(!xhr.timeout, 'a PATCH cannot have an absolute deadline while sending');
+    const progress = (at, loaded) => schedule(() => xhr.upload.onprogress({ loaded, lengthComputable: true }), at);
+    progress(10000, 250000);
+    if (mode === 'body stall') {
+      progress(35000, 250000);
+      return 50000;
+    }
+    progress(20000, 500000);
+    progress(30000, 750000);
+    progress(40000, 1000000);
+    schedule(() => xhr.upload.onload(), 42000);
+    return mode === 'slow' ? 71000 : 73000;
+  });
+  const item = file('slow.bin', CHUNK);
+  b.queue.add(item, '/');
+  b.run();
+  assert.deepEqual(sent, mode === 'slow' ? ['POST', 'PATCH', 'DELETE'] : ['POST', 'PATCH', 'HEAD', 'PATCH', 'DELETE']);
+  assert.deepEqual(server.completed, [item.bytes]);
+  assert.equal(b.done.length, 1);
+  assert.equal(b.active, 0);
+  assert.equal(b.pendingTimers, 0);
 }
 
 // Losing the final publication response is also recovery, never a duplicate file.
@@ -387,22 +419,87 @@ for (const status of [400, 401, 403, 413, 501]) {
   assert.equal(server.requests.filter(request => request.method === 'PATCH').length, 0);
 }
 
-// A lost first POST may arrive even after a successful retry and cleanup, or
-// after a gateway timeout prompted the user to cancel the file.
-for (const status of [0, 408, 502, 503, 504]) for (const cancel of [true, false]) {
+// Empty POSTs publish immediately. After a lost response, only a retained
+// receipt can establish success. Never replay creation on an expired key.
+for (const status of [200, 404, 410]) for (const reload of [false, true]) {
+  const server = new Server(), storage = new Storage();
+  const item = file('receipt.txt', 0);
+  let lost = false;
+  function respond(request, actual) {
+    const result = actual.respond(request);
+    if (!lost && request.method === 'POST') {
+      lost = true;
+      if (status !== 200) actual.sessions.clear();
+      return { status: 0 };
+    }
+    if (request.method === 'HEAD' && status === 410) return { status: 410 };
+    return result;
+  }
+  let b = browser(server, storage, respond);
+  const original = b.queue.add(item, '/Inbox/');
+  b.run(() => lost);
+  if (reload) {
+    b.queue.suspend();
+    b = browser(server, storage, respond);
+    b.queue.add(item, '/Inbox/');
+  }
+  b.run();
+  assert.deepEqual(server.requests.map(r => r.method), ['POST', 'HEAD', 'DELETE']);
+  assert.equal(server.completed.length, 1);
+  assert.equal(b.done.length, status === 200 ? 1 : 0);
+  assert.ok(server.cancelled.has(original.record.key));
+  assert.equal(storage.length, 0);
+  if (status !== 200) {
+    assert.match(b.errors[0], /Check the destination/);
+    const retry = b.queue.add(item, '/Inbox/');
+    b.run();
+    assert.notEqual(retry.record.key, original.record.key);
+    assert.equal(server.completed.length, 2, 'only explicit reselection starts over');
+  }
+}
+
+// A pending empty session (HEAD 409) can be finished without creating a
+// replacement, even if the server loses that session before PATCH arrives.
+for (const expire of [false, true]) {
+  const server = new Server();
+  const b = browser(server, undefined, (request, actual) => {
+    const result = actual.respond(request);
+    if (request.method === 'POST') {
+      actual.completed.pop();
+      delete actual.sessions.get(request.headers['Upload-Key']).published;
+      return { status: 0 };
+    }
+    if (request.method === 'HEAD') {
+      if (expire) actual.sessions.clear();
+      return { status: 409 };
+    }
+    return result;
+  });
+  b.queue.add(file('pending.txt', 0), '/'); b.run();
+  assert.deepEqual(server.requests.map(r => r.method), ['POST', 'HEAD', 'PATCH', 'DELETE']);
+  assert.equal(server.completed.length, expire ? 0 : 1);
+  assert.equal(b.done.length, expire ? 0 : 1);
+  if (expire) assert.match(b.errors[0], /Check the destination/);
+}
+
+// A lost first POST may arrive even after retry or cancellation. A missing
+// empty-file receipt also needs a marker, in case the first POST is delayed.
+for (const size of [0, 1]) for (const status of [0, 408, 502, 503, 504]) for (const cancel of [true, false]) {
   const server = new Server();
   let delayed;
   const b = browser(server, undefined, (request, actual) => {
     if (!delayed && request.method === 'POST') { delayed = request; return { status }; }
     return actual.respond(request);
   });
-  const job = b.queue.add(file('once.txt', 0), '/');
+  const job = b.queue.add(file('once.txt', size), '/');
   b.run(() => !!delayed);
   if (cancel) job.cancel();
   b.run();
-  assert.equal(server.completed.length, cancel ? 0 : 1);
+  const expected = !cancel && size ? 1 : 0;
+  assert.equal(server.completed.length, expected);
+  if (!cancel && !size) assert.match(b.errors[0], /Check the destination/);
   assert.equal(server.respond(delayed).status, 410);
-  assert.equal(server.completed.length, cancel ? 0 : 1);
+  assert.equal(server.completed.length, expected);
   assert.equal(b.storage.length, 0);
 }
 

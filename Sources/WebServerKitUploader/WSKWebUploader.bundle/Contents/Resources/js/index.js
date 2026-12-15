@@ -27,34 +27,13 @@
 
 var ENTER_KEYCODE = 13;
 
-// The root, not null: _reload() is called with _path from handlers that can fire before
-// the first listing comes back (the Refresh button, the EventSource "open" callback), and
-// a null there used to reach path.split("/") and throw. jQuery's Callbacks.fire has no
-// try/catch and .always() sits on the same list, so the throw also skipped the reload guard's
-// release — it stuck "busy" and every later reload queued forever, freezing the UI and holding an
-// /events slot open for nothing. That guard is no longer a counter; see _reloadInFlight below.
-var _path = "/";
-// The path most recently ASKED for. _path is only assigned when a listing comes back, so between
-// _reload(hashPath) and its response it still reads "/" — and the SSE onopen re-sync fired in that
-// window re-requested "/", landing the user at the root. That made every deep link, and simply
-// pressing Reload inside a subfolder, bounce to the top (33 of 40 attempts), which is the opposite
-// of what this file's own "Restore path from URL hash on page load" comment intends.
+// Only a successful listing confirms a destination. Refreshes always follow the
+// most recent navigation, even when an earlier request or a rename is pending.
+var _path = null;
 var _requestedPath = "/";
-var _pathRendered = false;  // The breadcrumb starts empty, so the first listing must always draw it.
-var _pendingReloads = [];
-// Owned SOLELY by _reload(), and cleared in its .always(), which jQuery always runs. It used to be a
-// counter that two independent parties incremented and decremented — _reload() around its own
-// request, and the rename box between onedit and onsubmit/onreset — and a counter like that is only
-// ever as correct as its least reliable decrement. It has now wedged twice for two different
-// reasons: once when a throw skipped _enableReloads() (see the note on _path above), and once when a
-// listing arrived while the rename box was open, because $("#listing").empty() destroys the box so
-// jeditable's onsubmit and onreset never fire and the onedit increment is never matched. Both left
-// it stuck above zero with every later reload queued forever, and the page silently stopped tracking
-// the share.
-//
-// Decrementing by the number of destroyed editors — the obvious repair — makes it worse: jeditable's
-// default onblur is 'cancel', which fires onreset too, so the same teardown can decrement twice and
-// the counter goes NEGATIVE, which is just as truthy and wedges identically.
+var _reloadPending = false;
+// Owned only by _reload() and cleared in its .always(). Editor state is read
+// separately from the DOM so losing an editor cannot wedge navigation.
 var _reloadInFlight = false;
 
 // Escape server-provided strings (file/folder names, device name) before they are
@@ -91,56 +70,68 @@ function _editorIsOpen() {
   return $("#listing").find("form input[name=value]").length > 0;
 }
 
+function _directoryPath(path) {
+  if (!path || path.charAt(0) !== '/') return '/';
+  return path.replace(/\/+$/, '') + '/';
+}
+
+function _destinationReady() {
+  return _path === _requestedPath;
+}
+
+function _canWrite(directory) {
+  if (_destinationReady() && directory === _path) return true;
+  _showError('Wait for the destination folder to load, then try again.', 'Folder unavailable', '');
+  return false;
+}
+
+function _updateControls() {
+  $('#upload-file, #fileupload, #create-folder, .button-move, .button-delete').prop('disabled', !_destinationReady());
+}
+
 function _flushPendingReloads() {
-  if ((_pendingReloads.length > 0) && !_reloadInFlight && !_editorIsOpen()) {
-    _reload(_pendingReloads.shift());
+  if (_reloadPending && !_reloadInFlight && !_editorIsOpen()) {
+    _reload(_requestedPath);
   }
 }
 
 function _reload(path, background) {
-  // Coerce at the single entry point rather than at each call site: everything below
-  // (and the server) treats a path as a string.
-  if (!path) {
-    path = "/";
-  }
-
   // A periodic refresh is expendable. Never queue it behind a navigation or rename, and never
   // let a hidden tab compete with the tab being used for the browser's finite connection pool.
   if (background && (document.hidden || _reloadInFlight || _editorIsOpen())) {
     return;
   }
 
-  _requestedPath = path;
+  path = _requestedPath = _directoryPath(path);
+  _updateControls();
 
   if (_reloadInFlight || _editorIsOpen()) {
-    if ($.inArray(path, _pendingReloads) < 0) {
-      _pendingReloads.push(path);
-    }
+    _reloadPending = true;
     return;
   }
 
+  _reloadPending = false;
   _reloadInFlight = true;
   $.ajax({
     url: 'list',
     type: 'GET',
     data: {path: path},
     dataType: 'json',
-    // A stalled periodic request must release the reload guard so navigation can resume.
-    timeout: background ? 10000 : 0
+    // A stalled listing must release the guard so navigation can resume.
+    timeout: background ? 10000 : 30000
   }).fail(function(jqXHR, textStatus, errorThrown) {
-    if (!background) {
+    if (!background && path === _requestedPath) {
       _showError("Failed retrieving contents of \"" + path + "\"", textStatus, errorThrown);
     }
   }).done(function(data, textStatus, jqXHR) {
-    // The user can start a rename or ask for another folder while the poll is on the wire.
-    // Leave that interaction intact; the next poll will use the latest requested directory.
-    if (background && (_editorIsOpen() || path !== _requestedPath)) {
+    if (path !== _requestedPath) return;
+    if (_editorIsOpen()) {
+      _reloadPending = true;
       return;
     }
     var scrollPosition = $(document).scrollTop();
     
-    if (!_pathRendered || (path != _path)) {
-      _pathRendered = true;
+    if (path !== _path) {
       $("#path").empty();
       if (path == "/") {
         $("#path").append('<li class="active">' + _escapeHTML(_device) + '</li>');
@@ -182,19 +173,21 @@ function _reload(path, background) {
       // cured it, here it is the browser's own and no seeding can. Compare against what the box can
       // hold, so "unchanged" means unchanged.
       var comparable = String(name).replace(/[\r\n]/g, "");
+      if (!_destinationReady()) return _escapeHTML(name);
       if (value != comparable) {
         var path = $(this).parent().parent().data("path");
+        var destination = _path + value;
         $.ajax({
           url: 'move',
           type: 'POST',
-          data: {oldPath: path, newPath: _path + value},
+          data: {oldPath: path, newPath: destination},
           dataType: 'json'
         }).fail(function(jqXHR, textStatus, errorThrown) {
-          _showError("Failed moving \"" + path + "\" to \"" + _path + value + "\"", textStatus, errorThrown);
+          _showError("Failed moving \"" + path + "\" to \"" + destination + "\"", textStatus, errorThrown);
         }).always(function() {
-          _reload(_path);
+          _reload(_requestedPath);
         });
-      }
+      } else return _escapeHTML(name);
       // jeditable puts the returned string back with .html(), so escape it — the input
       // now holds the real name, and a "<" in it would otherwise be parsed as markup.
       return _escapeHTML(value);
@@ -208,7 +201,8 @@ function _reload(path, background) {
         var name = $(this).parent().parent().data("name");
         return (name === undefined || name === null) ? revert : String(name);
       },
-      // Nothing to disable on edit any more — _editorIsOpen() sees the box itself. These only
+      onedit: _destinationReady,
+      // _editorIsOpen() sees the box itself. These only
       // flush, and do it after the current turn so jeditable has removed the form first; asking
       // while it is still in the DOM would answer "still editing" and skip the flush.
       onsubmit: function(settings, original) {
@@ -237,8 +231,9 @@ function _reload(path, background) {
       if (path[path.length - 1] == "/") {
         path = path.slice(0, path.length - 1);
       }
-      $("#move-input").data("path", path);
-      $("#move-input").val(path);
+      // A single-line input strips CR/LF even before the user edits it.
+      var input = $("#move-input").data("path", path).val(path);
+      input.data("initialValue", input.val()).data("directory", _path);
       $("#move-modal").modal("show");
     });
     
@@ -252,10 +247,11 @@ function _reload(path, background) {
       }).fail(function(jqXHR, textStatus, errorThrown) {
         _showError("Failed deleting \"" + path + "\"", textStatus, errorThrown);
       }).always(function() {
-        _reload(_path);
+        _reload(_requestedPath);
       });
     });
     
+    _updateControls();
     $(document).scrollTop(scrollPosition);
   }).always(function() {
     _reloadInFlight = false;
@@ -271,8 +267,10 @@ $(document).ready(function() {
     $("#fileupload").click();
   });
   
-  // Prevent event bubbling when using workaround above
+  // A file picker can stay open across navigation.
+  var pickerDirectory;
   $("#fileupload").click(function(event) {
+    pickerDirectory = _path;
     event.stopPropagation();
   });
   
@@ -302,7 +300,7 @@ $(document).ready(function() {
       job.context.find('.progress-bar').css('width', progress + '%').attr('aria-valuenow', progress);
     },
     ondone: function(job) {
-      _reload(_path);
+      _reload(_requestedPath);
     },
     onfinish: function(job, error) {
       job.context.remove();
@@ -317,16 +315,56 @@ $(document).ready(function() {
     if (event.persisted) { uploadQueue.resume(); refreshSavedUploads(); }
   });
 
-  // Keep the existing file picker/drop handling; the resumable queue owns all
-  // network work so each of four files holds at most one connection at a time.
+  function rejectFolder() {
+    _showError('No files were added. Select individual files instead.', 'Folder uploads are unsupported', '');
+    return false;
+  }
+
+  // Inspect the top level before blueimp starts enumerating a tree. Its
+  // directory reader may return only the first batch, even for a mixed drop.
+  document.addEventListener('drop', function(event) {
+    var items = event.dataTransfer && event.dataTransfer.items;
+    for (var i = 0; items && i < items.length; i++) {
+      var item = items[i];
+      var getEntry = item.webkitGetAsEntry || item.getAsEntry;
+      var entry = getEntry && getEntry.call(item);
+      if (entry && entry.isDirectory) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        rejectFolder();
+        return;
+      }
+    }
+  }, true);
+
+  // Validate the entire selection before blueimp splits it into single files.
+  function acceptFiles(data, directory) {
+    for (var i = 0; i < data.files.length; i++) {
+      var file = data.files[i];
+      if (file.relativePath || file.webkitRelativePath || file.entry) return rejectFolder();
+    }
+    if (!_canWrite(directory)) return false;
+    data.destination = directory;
+    return true;
+  }
+
   $("#fileupload").fileupload({
     dropZone: $(document),
     pasteZone: null,
     autoUpload: false,
+    change: function(e, data) {
+      var directory = pickerDirectory || _path;
+      pickerDirectory = null;
+      return acceptFiles(data, directory);
+    },
+    drop: function(e, data) {
+      return acceptFiles(data, _path);
+    },
     add: function(e, data) {
       var file = data.files[0];
       // Capture the destination before hashing or a later navigation can move it.
-      var destination = _path;
+      var destination = data.destination || _path;
+      if (!_canWrite(destination)) return false;
       if (!WSKUploadQueue.supported()) {
         _showError('This browser does not support resumable file uploads.', 'Upload unavailable', 'Please use a current browser');
         return;
@@ -357,23 +395,24 @@ $(document).ready(function() {
   });
   
   $("#create-folder").click(function(event) {
-    $("#create-input").val("Untitled folder");
+    $("#create-input").data("directory", _path).val("Untitled folder");
     $("#create-modal").modal("show");
   });
   
   $("#create-confirm").click(function(event) {
     $("#create-modal").modal("hide");
     var name = $("#create-input").val();
-    if (name != "") {
+    var directory = $("#create-input").data("directory");
+    if (name != "" && _canWrite(directory)) {
       $.ajax({
         url: 'create',
         type: 'POST',
-        data: {path: _path + name},
+        data: {path: directory + name},
         dataType: 'json'
       }).fail(function(jqXHR, textStatus, errorThrown) {
-        _showError("Failed creating folder \"" + name + "\" in \"" + _path + "\"", textStatus, errorThrown);
+        _showError("Failed creating folder \"" + name + "\" in \"" + directory + "\"", textStatus, errorThrown);
       }).always(function() {
-        _reload(_path);
+        _reload(_requestedPath);
       });
     }
   });
@@ -393,7 +432,8 @@ $(document).ready(function() {
     $("#move-modal").modal("hide");
     var oldPath = $("#move-input").data("path");
     var newPath = $("#move-input").val();
-    if ((newPath != "") && (newPath[0] == "/") && (newPath != oldPath)) {
+    if (newPath && newPath[0] === "/" && newPath !== $("#move-input").data("initialValue") &&
+        _canWrite($("#move-input").data("directory"))) {
       $.ajax({
         url: 'move',
         type: 'POST',
@@ -402,13 +442,13 @@ $(document).ready(function() {
       }).fail(function(jqXHR, textStatus, errorThrown) {
         _showError("Failed moving \"" + oldPath + "\" to \"" + newPath + "\"", textStatus, errorThrown);
       }).always(function() {
-        _reload(_path);
+        _reload(_requestedPath);
       });
     }
   });
   
   $("#reload").click(function(event) {
-    _reload(_path);
+    _reload(_requestedPath);
   });
 
   // Read the current path out of the URL hash, defaulting to the root. The hash is
@@ -425,7 +465,7 @@ $(document).ready(function() {
     } catch (e) {
       return "/";
     }
-    return (hashPath && hashPath.charAt(0) === '/') ? hashPath : "/";
+    return _directoryPath(hashPath);
   }
 
   // Restore path from URL hash on page load, or start at root
@@ -434,7 +474,7 @@ $(document).ready(function() {
   // Handle browser back/forward navigation
   $(window).on('hashchange', function() {
     var hashPath = _pathFromHash();
-    if (hashPath !== _path) {
+    if (hashPath !== _requestedPath) {
       _reload(hashPath);
     }
   });
@@ -530,14 +570,15 @@ $(document).ready(function() {
         var np = data.newPath.replace(/\/+$/, '');
         newDir = np.substring(0, np.lastIndexOf('/') + 1) || '/';
       }
-      if (eventDir === _path || newDir === _path) {
-        _reload(_path);
+      if (eventDir === _requestedPath || newDir === _requestedPath) {
+        _reload(_requestedPath);
       }
     };
 
     // A follower tab holds no socket of its own and learns about changes from the leader.
     _eventChannel.onmessage = function(event) {
-      _applyChangeEvent(event.data);
+      if (event.data.type === 'resync') _reload(_requestedPath);
+      else _applyChangeEvent(event.data);
     };
 
     var _openEventStream = function() {
@@ -554,9 +595,8 @@ $(document).ready(function() {
       });
 
       eventSource.onopen = function() {
-        // Re-sync on every (re)connect so any change missed while disconnected is picked up
-        // instead of leaving a stale listing. Against the path most recently REQUESTED, not the
-        // one already rendered — on a deep link the listing has not arrived yet.
+        // Every tab may have missed changes in its own folder.
+        _eventChannel.postMessage({ type: 'resync' });
         _reload(_requestedPath);
       };
 

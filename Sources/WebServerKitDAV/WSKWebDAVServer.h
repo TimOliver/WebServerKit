@@ -44,7 +44,9 @@ NS_ASSUME_NONNULL_BEGIN
 @optional
 
 /**
- *  This method is called whenever a file has been downloaded.
+ *  Called after the server finishes sending a file body. Each successful GET
+ *  counts once, including a partial download (206). HEAD and aborted transfers
+ *  do not trigger this callback.
  */
 - (void)davServer:(WSKWebDAVServer *)server didDownloadFileAtPath:(NSString *)path;
 
@@ -93,6 +95,9 @@ NS_ASSUME_NONNULL_BEGIN
  *  Absolute COPY and MOVE destinations must match the request origin or an
  *  alias in WSKOption_AllowedOrigins. MOVE requires an explicit Overwrite: T
  *  to replace an existing item. COPY permits replacement by default.
+ *  Neither method can overwrite an ancestor of the source. MOVE requires
+ *  a single filesystem. Replacing a nonempty collection requires filesystem
+ *  support for an atomic exchange.
  *
  *  See the README.md file for more information about the features of WSKWebDAVServer.
  */

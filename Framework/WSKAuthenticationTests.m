@@ -307,7 +307,8 @@
     [server addDefaultHandlerForMethod:@"GET"
                           requestClass:[WSKRequest class]
                           processBlock:^WSKResponse *(WSKRequest *request) {
-                              return [WSKDataResponse responseWithText:[NSString stringWithFormat:@"served:%@", request.query[@"file"] ?: @"none"]];
+                              NSString *const file = request.query[@"file"];
+                              return [WSKDataResponse responseWithText:[NSString stringWithFormat:@"served:%@", file ? file : @"none"]];
                           }];
     NSDictionary *options = @{
         WSKOption_Port: @0,
@@ -361,6 +362,10 @@
     XCTAssertEqualObjects(WSKExtractHeaderValueParameter(@"Digest realm=\"r\", cnonce=\"CLIENT\", nonce=\"REAL\"", @"nonce"), @"REAL");
     XCTAssertEqualObjects(WSKExtractHeaderValueParameter(@"Digest realm=\"r\", nonce=\"N\", myuri=\"/shadow\", uri=\"/real\"", @"uri"), @"/real");
     XCTAssertNil(WSKExtractHeaderValueParameter(@"form-data; filename=\"only.txt\"", @"name"));
+    NSString *const digest = @"Digest realm=\"test \\\"name\\\", qop=ignore\", qop=auth,nc=00000001,cnonce=\"A,B\"";
+    XCTAssertEqualObjects(WSKExtractHeaderValueParameter(digest, @"qop"), @"auth");
+    XCTAssertEqualObjects(WSKExtractHeaderValueParameter(digest, @"nc"), @"00000001");
+    XCTAssertEqualObjects(WSKExtractHeaderValueParameter(digest, @"cnonce"), @"A,B");
 
     // Ordinary cases must be unaffected.
     XCTAssertEqualObjects(WSKExtractHeaderValueParameter(@"form-data; name=\"upload\"; filename=\"a.txt\"", @"name"), @"upload");

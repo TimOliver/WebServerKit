@@ -190,6 +190,8 @@ Web Based Uploads in iOS Apps
 
 WSKWebUploader is a subclass of ```WSKWebServer``` that provides a ready-to-use HTML 5 file uploader & downloader. This lets users upload, download, delete files and create directories from a directory inside your iOS app's sandbox using a clean user interface in their web browser.
 
+Once the destination folder has loaded, select or drop one or more files. If a drop includes a folder, the browser rejects the entire drop before uploading anything. Create the folders in the web interface and add their files separately.
+
 Each browser tab uploads up to four files concurrently and queues additional files. Uploads use chunks of up to 1 MiB, adapt to smaller server limits and reconnect after interruptions. After reloading the page, select the same file in the same folder to resume. The browser verifies its SHA-256 hash first. Use **Manage saved uploads** to discard interrupted transfers without reselecting the files. You can also cancel individual uploads while queued or in progress.
 
 Resumable sessions default to a private cache outside the share and expire after 24 hours without progress. Completed files are published atomically. Hosts can configure `resumableUploadDirectory` and `resumableUploadTimeout` before starting. See the [resumable upload documentation](Scripts/ResumableUploads/README.md) for limits, protocol details, cleanup, and validation. Cancellation sends DELETE directly. It never retries creation or removes a file that has already been published. The browser retries failed receipt cleanup separately from the active upload queue.
@@ -221,6 +223,10 @@ WebDAV Server in iOS Apps
 =========================
 
 WSKWebDAVServer is a subclass of ```WSKWebServer``` that provides a class 1 compliant [WebDAV](https://en.wikipedia.org/wiki/WebDAV) server. This lets users upload, download, delete files and create directories from a directory inside your iOS app's sandbox using any WebDAV client like [Transmit](https://panic.com/transmit/) (Mac), [ForkLift](http://binarynights.com/forklift/) (Mac) or [CyberDuck](http://cyberduck.io/) (Mac / Windows).
+
+COPY and MOVE refuse to replace a parent of the source. MOVE requires both paths to be on the same filesystem. Replacing a nonempty directory requires support for atomic exchange. On filesystems without that support, the server refuses the replacement and preserves the existing directory.
+
+Both the WebDAV server and web uploader report a download to the delegate after the server finishes sending the body of a successful GET. Each completed range request counts once. HEAD, cache validation without a body, rejected requests and interrupted transfers do not count.
 
 Finder can acquire, refresh and release exclusive depth-zero write locks on existing resources. All DAV clients must supply matching lock tokens when modifying those resources. Locks last up to 600 seconds per grant and apply to one server instance. Direct filesystem edits, a separate uploader and other server instances do not participate. This is partial class 2 support.
 
@@ -254,7 +260,7 @@ Simply instantiate and run a ```WSKWebDAVServer``` instance then connect to ```h
 Serving a Static Website
 ========================
 
-WSKWebServer includes a built-in handler that can recursively serve a directory (it also lets you control how the ["Cache-Control"](http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.9) header should be set):
+WSKWebServer includes a built-in handler that can recursively serve a directory and set [Cache-Control](http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.9). Its URL prefix matches case-insensitively. Filenames follow the filesystem's case rules. Directory requests without a trailing slash receive a 307 redirect that preserves the query so relative links resolve in the right folder.
 
 **macOS version (command line tool):**
 ```objectivec

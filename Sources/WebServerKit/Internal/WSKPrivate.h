@@ -225,6 +225,7 @@ extern NSString *_Nullable WSKNormalizeHeaderValue(NSString *_Nullable value);
 extern NSString *_Nullable WSKTruncateHeaderValue(NSString *_Nullable value);
 extern NSString *_Nullable WSKExtractHeaderValueParameter(NSString *_Nullable value, NSString *attribute);
 extern NSStringEncoding WSKStringEncodingFromCharset(NSString *charset);
+extern NSDictionary<NSString *, NSString *> *WSKParseURLEncodedFormData(NSData *data, NSStringEncoding encoding);
 extern BOOL WSKIsTextContentType(NSString *type);
 extern NSString *WSKDescribeData(NSData *data, NSString *contentType);
 extern NSString *WSKComputeMD5Digest(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -252,6 +253,8 @@ extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL include
 @end
 
 @interface WSKWebServer ()
+// Runs on the listener state queue. Implementations must not re-enter it.
+- (void)listenerRunningDidChange:(BOOL)running;
 @property (nonatomic, readonly) WSKListenerRun *listenerRun;
 @property (nonatomic, readonly) NSUInteger maximumUploadSize;
 @property (nonatomic, readonly, nullable) WSKUploadBudget *uploadBudget;
@@ -301,7 +304,14 @@ extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL include
 - (void)setAttribute:(nullable id)attribute forKey:(NSString *)key;
 @end
 
+@interface WSKFileResponse ()
+// Report open(2) errors to the single-file route without a second, racy lookup.
+- (nullable instancetype)initWithFile:(NSString *)path byteRange:(NSRange)range isAttachment:(BOOL)attachment ifRange:(nullable NSString *)ifRange mimeTypeOverrides:(nullable NSDictionary<NSString *, NSString *> *)overrides openError:(nullable int *)openError;
+@end
+
 @interface WSKResponse ()
+// Only a complete successful body transfer, including an entire requested range.
+@property (nonatomic, copy, nullable) dispatch_block_t bodyDidFinish;
 @property (nonatomic, readonly) NSDictionary<NSString *, NSString *> *additionalHeaders;
 @property (nonatomic, readonly) BOOL usesChunkedTransferEncoding;
 - (BOOL)isPartialContent;

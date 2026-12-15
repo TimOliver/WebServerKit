@@ -269,6 +269,8 @@ class Proxy extends EventEmitter {
     });
     upstream.on('response', reply => {
       upstreamResponse = reply;
+      // Propagate an interrupted event stream when the owned host restarts.
+      reply.once('aborted', () => response.destroy());
       record.status = reply.statusCode;
       if (reply.headers['retry-after']) record.retry_after = reply.headers['retry-after'];
       record.response_offset = reply.headers['upload-offset'] === undefined ? null : Number(reply.headers['upload-offset']);
@@ -357,7 +359,8 @@ async function uploadFinished(page, root, items) {
 async function selectFiles(page, items) {
   // DOMContentLoaded can precede jQuery's deferred ready callback. Wait for the
   // actual picker binding, not merely the statically rendered input element.
-  await page.waitForFunction(() => window.jQuery && window.jQuery('#fileupload').data('blueimp-fileupload'));
+  await page.waitForFunction(() => window.jQuery && window.jQuery('#fileupload').data('blueimp-fileupload') &&
+    !document.getElementById('fileupload').disabled);
   await page.locator('#fileupload').setInputFiles(items.map(({ name, mimeType, buffer }) => ({ name, mimeType, buffer })));
 }
 
@@ -411,6 +414,91 @@ async function runBaseline(page, proxy, root, report) {
     fault_request: fault.id, attempts: attempts.length, automatic_resume: false });
 }
 
+async function runDestinations(page, proxy, root, report) {
+  const docs = path.join(root, 'share', 'Docs');
+  await fs.mkdir(docs);
+  await fs.writeFile(path.join(docs, 'old.txt'), 'original');
+  await fs.writeFile(path.join(docs, 'line\nbreak.txt'), 'unchanged');
+  const tab = await page.context().newPage();
+  tab.on('pageerror', error => report.browser_errors.push(error.stack || String(error)));
+  let held;
+  await tab.route('**/list?*', route => { held = route; }, { times: 1 });
+  await tab.goto(proxy.origin + '/#%2FDocs', { waitUntil: 'domcontentloaded' });
+  await eventually('first deep-link listing held', () => held);
+  for (const id of ['upload-file', 'fileupload', 'create-folder']) assert(await tab.locator('#' + id).isDisabled());
+  await tab.locator('#reload').click();
+  await held.continue();
+  await tab.locator('#path li.active').filter({ hasText: 'Docs' }).waitFor();
+  assert.equal(new URL(tab.url()).hash, '#%2FDocs%2F');
+  assert(await tab.locator('#fileupload').isEnabled());
+
+  // Exercise the browser's real drop handlers with synthetic entries. The
+  // directory reader would paginate after 100 files and includes nested names.
+  const before = proxy.serial;
+  const reads = await tab.evaluate(() => {
+    let reads = 0;
+    const file = name => ({ isFile: true, name, file: resolve => resolve(new File(['data'], name)) });
+    const directory = (name, entries) => ({ isDirectory: true, name, createReader() {
+      return { readEntries(resolve) { reads++; resolve(entries.splice(0, 100)); } };
+    } });
+    const entries = Array.from({ length: 105 }, (_, i) => file('entry-' + i + '.txt'));
+    entries.push(directory('a', [file('same.txt')]), directory('b', [file('same.txt')]));
+    const items = [file('loose.txt'), directory('tree', entries)].map(entry => ({
+      kind: 'file', webkitGetAsEntry: () => entry, getAsFile: () => entry.isFile ? new File(['data'], entry.name) : null
+    }));
+    const event = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', { value: { items, files: [items[0].getAsFile()] } });
+    document.body.dispatchEvent(event);
+    return reads;
+  });
+  assert.equal(reads, 0);
+  const warning = tab.locator('.alert-danger').filter({ hasText: 'Folder uploads' });
+  await warning.locator('.close').click();
+  await warning.waitFor({ state: 'detached' });
+  assert.equal(await tab.locator('#uploads tr').count(), 0);
+  assert(!report.requests.some(r => r.id > before && r.method === 'POST'));
+  assert.deepEqual((await fs.readdir(docs)).sort(), ['line\nbreak.txt', 'old.txt']);
+  report.scenarios.push({ name: 'mixed folder drop rejected before enumeration or writes', passed: true });
+
+  await tab.locator('#listing .edit').filter({ hasText: 'old.txt' }).click();
+  const edit = tab.locator('#listing input[name=value]');
+  await edit.fill('new.txt');
+  await edit.press('Enter');
+  await tab.locator('#listing .edit').filter({ hasText: 'new.txt' }).waitFor();
+  assert.equal(await fs.readFile(path.join(docs, 'new.txt'), 'utf8'), 'original');
+  await tab.locator('#create-folder').click();
+  await tab.locator('#create-input').fill('Created');
+  await tab.locator('#create-confirm').click();
+  await tab.locator('#listing .edit').filter({ hasText: 'Created' }).waitFor();
+  assert((await fs.stat(path.join(docs, 'Created'))).isDirectory());
+  const beforeMove = proxy.serial;
+  await tab.locator('#listing tr').filter({ hasText: 'break.txt' }).locator('.button-move').click();
+  await tab.locator('#move-confirm').click();
+  await tab.locator('#move-modal').waitFor({ state: 'hidden' });
+  assert(!report.requests.some(r => r.id > beforeMove && r.method === 'POST' && r.url === '/move'));
+  assert.equal(await fs.readFile(path.join(docs, 'line\nbreak.txt'), 'utf8'), 'unchanged');
+
+  const item = fixture('pinned.bin', MIB / 4);
+  proxy.setMode({ type: 'hold', offset: 0 });
+  await selectFiles(tab, [item]);
+  await eventually('upload held during navigation', () => proxy.held === 1);
+  let navigation;
+  await tab.route('**/list?*', route => { navigation = route; }, { times: 1 });
+  await tab.locator('#path a').first().click();
+  await eventually('next folder listing held', () => navigation);
+  assert(await tab.locator('#fileupload').isDisabled());
+  proxy.setMode(null);
+  proxy.release();
+  await uploadFinished(tab, root, [{ ...item, name: 'Docs/' + item.name }]);
+  await navigation.continue();
+  await tab.locator('#listing .edit').filter({ hasText: 'asset.bin' }).waitFor();
+  await tab.waitForFunction(() => window.jQuery.active === 0);
+  assert.equal(new URL(tab.url()).hash, '');
+  assert(!(await fs.readdir(path.join(root, 'share'))).includes(item.name));
+  await tab.close();
+  report.scenarios.push({ name: 'slow bookmark, rename, create, unchanged Move and navigation during upload', passed: true });
+}
+
 async function runRecovery(page, proxy, host, root, report) {
   const item = fixture('creation-and-chunk.bin', 3 * MIB + 13, 31);
   const after = proxy.serial;
@@ -433,6 +521,13 @@ async function runRecovery(page, proxy, host, root, report) {
   report.scenarios.push({ name: 'lost creation acknowledgement and interrupted chunk', passed: true,
     key: creation.key, creation_attempts: creations.length, recovered_offset: reconciled.response_offset, sha256: item.sha256 });
 
+  let follower;
+  if (report.browser_environment.webLocks && report.browser_environment.broadcastChannel) {
+    follower = await page.context().newPage();
+    follower.on('pageerror', error => report.browser_errors.push(error.stack || String(error)));
+    await follower.goto(proxy.origin + '/#%2FDocs%2F', { waitUntil: 'domcontentloaded' });
+    await follower.locator('#listing .edit').filter({ hasText: 'new.txt' }).waitFor();
+  }
   const finalItem = fixture('final-restart.bin', MIB + 23, 41);
   const finalStart = proxy.serial;
   proxy.setMode({ type: 'drop-final' });
@@ -442,10 +537,16 @@ async function runRecovery(page, proxy, host, root, report) {
   const previousPID = host.child.pid;
   proxy.target = null;
   await host.stop(true);
+  if (follower) await fs.writeFile(path.join(root, 'share', 'Docs', 'offline.txt'), 'added while disconnected');
   await host.start();
   proxy.target = host.port;
   proxy.setMode(null);
   await uploadFinished(page, root, [finalItem]);
+  if (follower) {
+    await follower.locator('#listing .edit').filter({ hasText: 'offline.txt' }).waitFor();
+    await follower.close();
+    report.scenarios.push({ name: 'shared stream follower refreshes its own folder after reconnect', passed: true });
+  }
   const completedHead = report.requests.find(record => record.id > finalFault.id && record.method === 'HEAD' &&
     record.key === finalFault.key && record.response_offset === finalItem.buffer.length && record.status === 200);
   assert(completedHead, 'Final reply loss did not recover the completed receipt after process restart');
@@ -620,6 +721,7 @@ try {
   await normalFour(page, proxy, host, root, report, options.baseline);
   if (options.baseline) await runBaseline(page, proxy, root, report);
   else {
+    await runDestinations(page, proxy, root, report);
     await runRecovery(page, proxy, host, root, report);
     await runLimitedUploads(page, proxy, host, root, report);
   }

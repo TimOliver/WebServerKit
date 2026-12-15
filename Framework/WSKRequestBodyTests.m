@@ -162,6 +162,28 @@ static BOOL WaitForUploadBytes(WSKWebServer *server, NSUInteger expected) {
     XCTAssertEqualObjects(WSKParseURLEncodedForm(@"plus+\u0301name=v+\u0301&encoded%2B\u0301=%2B\u0301"), spaces);
 }
 
+- (void)testFormComponentsDecodeOctetsWithTheDeclaredCharset {
+    for (NSArray<NSString *> *example in @[@[@"iso-8859-1", @"caf%E9", @"café"], @[@"windows-1252", @"%80", @"€"]]) {
+        NSString *const type = [@"application/x-www-form-urlencoded; charset=" stringByAppendingString:example[0]];
+        WSKURLEncodedFormRequest *const request = OpenBodyRequest(WSKURLEncodedFormRequest.class, @{@"Content-Type": type});
+        NSString *const data = [NSString stringWithFormat:@"item=%@&%@=one+%%2B%%26%%3D&bad=%%XX&label=ok", example[1], example[1]];
+        XCTAssertTrue([request performWriteData:UTF8Data(data) error:NULL]);
+        XCTAssertTrue([request performClose:NULL]);
+        NSDictionary *const expected = @{@"item": example[2], example[2]: @"one +&=", @"label": @"ok"};
+        XCTAssertEqualObjects(request.arguments, expected);
+    }
+    XCTAssertEqualObjects(WSKParseURLEncodedForm(@"item=caf%E9&label=ok"), (@{@"label": @"ok"}));
+}
+
+- (void)testMultipartDispositionHonorsQuotedParameterBoundaries {
+    WSKMultiPartFormRequest *const request = OpenBodyRequest(WSKMultiPartFormRequest.class, @{@"Content-Type": @"multipart/form-data; boundary=X"});
+    NSString *const body = @"--X\r\nContent-Disposition: form-data; filename=\" Project \\\"draft\\\"; name=ACME.pdf\"; name=\"file\"\r\nContent-Type: application/pdf\r\n\r\ndata\r\n--X--\r\n";
+    XCTAssertTrue([request performWriteData:UTF8Data(body) error:NULL]);
+    XCTAssertTrue([request performClose:NULL]);
+    XCTAssertEqualObjects(request.files.firstObject.controlName, @"file");
+    XCTAssertEqualObjects(request.files.firstObject.fileName, @" Project \"draft\"; name=ACME.pdf");
+}
+
 - (void)testURLEncodedFieldsRoundTripThroughQueryAndFormBody {
     WSKWebServer *const server = [[WSKWebServer alloc] init];
     [server addHandlerForMethod:@"GET"
