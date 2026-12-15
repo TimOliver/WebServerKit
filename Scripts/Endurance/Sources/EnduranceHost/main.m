@@ -159,6 +159,8 @@ int main(int argc, const char *argv[]) {
                 WSKOption_ConnectionIdleTimeout: @5.0, WSKOption_ConnectionKeepAliveTimeout: @2.0
                 // Omit BonjourName to disable advertising; this is loopback-only.
             } mutableCopy];
+            NSString *const budget = NSProcessInfo.processInfo.environment[@"WSK_ENDURANCE_STAGING_BYTES"];
+            if (budget.length) options[WSKOption_MaxInFlightUploadSize] = @(budget.longLongValue);
             if (![uploader startWithOptions:options error:error]) return NO;
             uploaderPort = uploader.port;
             options[WSKOption_Port] = @(davPort);

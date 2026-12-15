@@ -467,7 +467,7 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
     return _limit - self.usedBytes;
 }
 
-- (BOOL)_reserveBytes:(NSUInteger)bytes {
+- (BOOL)reserveBytes:(NSUInteger)bytes {
     @synchronized(self) {
         if (bytes > _limit - _usedBytes) {
             return NO;
@@ -477,7 +477,7 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
     }
 }
 
-- (void)_releaseBytes:(NSUInteger)bytes {
+- (void)releaseBytes:(NSUInteger)bytes {
     @synchronized(self) {
         WSK_DCHECK(bytes <= _usedBytes);
         _usedBytes -= bytes;
@@ -487,7 +487,6 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
 @end
 
 @implementation WSKRequest {
-    NSUInteger _stagedFileBytes;
     BOOL _opened;
     double _gzipQuality;
     NSMutableArray<WSKBodyDecoder *> *_decoders;
@@ -629,19 +628,11 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
     return [_path rangeOfCharacterFromSet:unsafe].location == NSNotFound ? _path : [[_path componentsSeparatedByCharactersInSet:unsafe] componentsJoinedByString:@"?"];
 }
 
-- (BOOL)reserveUploadBytes:(NSUInteger)bytes {
+- (NSUInteger)effectiveUploadLimit {
     if (!_uploadBudget) {
-        return YES;
+        return _maximumUploadSize;
     }
-    if (![_uploadBudget _reserveBytes:bytes]) {
-        return NO;
-    }
-    _stagedFileBytes += bytes;
-    return YES;
-}
-
-- (void)dealloc {
-    [_uploadBudget _releaseBytes:_stagedFileBytes];
+    return _maximumUploadSize ? MIN(_maximumUploadSize, _uploadBudget.limit) : _uploadBudget.limit;
 }
 
 - (BOOL)hasEncodedBody {

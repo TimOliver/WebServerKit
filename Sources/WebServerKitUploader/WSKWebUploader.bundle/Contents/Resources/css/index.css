@@ -128,3 +128,13 @@
 .uploading {
   display: none;
 }
+
+#upload-resume-hint summary {
+  cursor: pointer;
+  display: list-item;
+}
+
+#saved-uploads li {
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}

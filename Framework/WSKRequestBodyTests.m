@@ -466,6 +466,34 @@ static BOOL WaitForUploadBytes(WSKWebServer *server, NSUInteger expected) {
     }
 }
 
+- (void)testRetainingOneMultipartFileKeepsOnlyItsOwnStagingReservation {
+    WSKUploadBudget *const budget = [[WSKUploadBudget alloc] initWithLimit:5];
+    WSKMultiPartFile *kept = nil;
+    __weak WSKMultiPartFormRequest *released = nil;
+    @autoreleasepool {
+        NSDictionary *const headers = @{@"Content-Type": @"multipart/form-data; boundary=X", @"Transfer-Encoding": @"chunked"};
+        WSKMultiPartFormRequest *const request = [[WSKMultiPartFormRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/") headers:headers path:@"/" query:@{}];
+        request.uploadBudget = budget;
+        released = request;
+        XCTAssertTrue([request prepareForWriting]);
+        XCTAssertTrue([request performOpen:NULL]);
+        NSData *const body = UTF8Data(@"--X\r\nContent-Disposition: form-data; name=\"a\"; filename=\"1\"\r\n\r\nabc\r\n"
+                                      @"--X\r\nContent-Disposition: form-data; name=\"b\"; filename=\"2\"\r\n\r\nde\r\n--X--");
+        XCTAssertTrue(WriteMultipartInSlices(request, body, NULL));
+        XCTAssertTrue([request performClose:NULL]);
+        XCTAssertEqual(budget.usedBytes, (NSUInteger)5);
+        kept = [request firstFileForControlName:@"b"];
+    }
+    XCTAssertNil(released);
+    XCTAssertEqual(budget.usedBytes, (NSUInteger)2);
+    XCTAssertFalse([budget reserveBytes:4]);
+    NSString *const path = kept.temporaryPath;
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], UTF8Data(@"de"));
+    kept = nil;
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path]);
+    XCTAssertEqual(budget.usedBytes, (NSUInteger)0);
+}
+
 - (void)testInFlightLimitIsSharedByPlainAndMultipartFilesAndReleasedAfterRefusal {
     WSKWebServer *const server = [[WSKWebServer alloc] init];
     [server addHandlerForMethod:@"POST" path:@"/file" requestClass:WSKFileRequest.class processBlock:^WSKResponse *(WSKRequest *request) {
@@ -491,7 +519,20 @@ static BOOL WaitForUploadBytes(WSKWebServer *server, NSUInteger expected) {
 
         NSString *const known = @"POST /file HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n";
         NSString *const early = SendRawRequestUntilMarker(server.port, known, @"\r\n\r\n", 3.0);
-        XCTAssertTrue(ReplyHasStatus(early, 413), @"%@", early);
+        XCTAssertTrue(ReplyHasStatus(early, 503), @"%@", early);
+        XCTAssertTrue([early localizedCaseInsensitiveContainsString:@"Retry-After: 1\r\n"], @"%@", early);
+
+        // A permanently oversized file must not be invited to retry, even
+        // when another request also holds part of the budget.
+        NSString *const oversized = [known stringByReplacingOccurrencesOfString:@"Length: 3" withString:@"Length: 6"];
+        NSString *const permanent = SendRawRequestUntilMarker(server.port, oversized, @"\r\n\r\n", 3.0);
+        XCTAssertTrue(ReplyHasStatus(permanent, 413), @"%@", permanent);
+        XCTAssertFalse([permanent localizedCaseInsensitiveContainsString:@"Retry-After:"]);
+
+        NSString *const streamed = @"POST /file HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        NSString *const busy = SendRawRequest(server.port, streamed);
+        XCTAssertTrue(ReplyHasStatus(busy, 503), @"%@", busy);
+        XCTAssertTrue([busy localizedCaseInsensitiveContainsString:@"Retry-After: 1\r\n"], @"%@", busy);
 
         // The first file fills the remaining two bytes. Refusing the next
         // file must return only this form's reservation, leaving three held.
@@ -499,7 +540,8 @@ static BOOL WaitForUploadBytes(WSKWebServer *server, NSUInteger expected) {
                                @"--X\r\nContent-Disposition: form-data; name=\"b\"; filename=\"2\"\r\n\r\nc\r\n--X--";
         NSString *const form = [NSString stringWithFormat:@"POST /form HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=X\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)body.length, body];
         NSString *const refused = SendRawRequest(server.port, form);
-        XCTAssertTrue(ReplyHasStatus(refused, 413), @"%@", refused);
+        XCTAssertTrue(ReplyHasStatus(refused, 503), @"%@", refused);
+        XCTAssertTrue([refused localizedCaseInsensitiveContainsString:@"Retry-After: 1\r\n"], @"%@", refused);
         XCTAssertTrue(WaitForUploadBytes(server, 3));
 
         XCTAssertEqual(send(fd, "0\r\n\r\n", 5, 0), (ssize_t)5);
@@ -510,6 +552,15 @@ static BOOL WaitForUploadBytes(WSKWebServer *server, NSUInteger expected) {
 
         NSString *const retry = SendRawRequest(server.port, form);
         XCTAssertTrue(ReplyHasStatus(retry, 200), @"%@", retry);
+        XCTAssertTrue(WaitForUploadBytes(server, 0));
+
+        NSString *const largeBody = [body stringByReplacingOccurrencesOfString:@"\r\nab\r\n" withString:@"\r\nabcde\r\n"];
+        NSString *const largeForm = [NSString stringWithFormat:@"POST /form HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=X\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)largeBody.length, largeBody];
+        NSString *const rejected = SendRawRequest(server.port, largeForm);
+        XCTAssertTrue(ReplyHasStatus(rejected, 413), @"%@", rejected);
+        XCTAssertTrue(WaitForUploadBytes(server, 0));
+        NSString *const largeChunks = [streamed stringByReplacingOccurrencesOfString:@"\r\n0\r\n" withString:@"\r\n3\r\ndef\r\n0\r\n"];
+        XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, largeChunks), 413));
         XCTAssertTrue(WaitForUploadBytes(server, 0));
     } @finally {
         close(fd);

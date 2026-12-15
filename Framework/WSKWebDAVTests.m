@@ -1431,6 +1431,17 @@ static NSString *DAVCustomMetadataValue(NSString *uri, NSString *name) {
     [fm removeItemAtPath:dir error:NULL];
 }
 
+- (void)testDAVMKCOLChecksDecodedBodyForBothTransferEncodings {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebDAVServer *const server = [self _davMetadataServerAtDirectory:dir];
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"MKCOL /Empty HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"), 201));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"MKCOL /Chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), 201));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"MKCOL /Body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx"), 415));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"MKCOL /ChunkBody HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"), 415));
+    [server stop];
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:NULL];
+}
+
 // RFC 4918 §9.3.1: MKCOL on a URL that already identifies a resource MUST answer 405. This
 // answered 500, because createDirectoryAtPath:withIntermediateDirectories:NO fails with
 // NSFileWriteFileExistsError and the error mapping recognises only the full-volume cases, so
@@ -1563,9 +1574,15 @@ static NSString *DAVCustomMetadataValue(NSString *uri, NSString *name) {
     XCTAssertTrue([@"MEMBER" writeToFile:[dir stringByAppendingPathComponent:@"Coll/member.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
     XCTAssertTrue([@"DEEP" writeToFile:[dir stringByAppendingPathComponent:@"Coll/Inner/deep.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
 
-    WSKWebDAVServer *server = [[WSKWebDAVServer alloc] initWithUploadDirectory:dir];
+    WSKGatedMetadataDAVServer *server = [[WSKGatedMetadataDAVServer alloc] initWithUploadDirectory:dir];
     NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
     XCTAssertTrue([server startWithOptions:options error:NULL]);
+
+    NSString *const body = @"<D:propertyupdate xmlns:D=\"DAV:\" xmlns:X=\"urn:notes\"><D:set><D:prop><X:note>alpha</X:note></D:prop></D:set></D:propertyupdate>";
+    NSString *const patch = [NSString stringWithFormat:@"PROPPATCH /Coll HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/xml\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)UTF8Data(body).length, body];
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, patch), 207));
+    NSData *const properties = DAVDeadPropertyBytes([dir stringByAppendingPathComponent:@"Coll"]);
+    XCTAssertNotNil(properties);
 
     NSString *shallow = SendRawRequest(server.port, @"COPY /Coll HTTP/1.1\r\nHost: localhost\r\nDestination: /Shallow\r\nDepth: 0\r\n\r\n");
     XCTAssertTrue([shallow hasPrefix:@"HTTP/1.1 201"], @"a shallow collection copy still succeeds: %@", [shallow substringToIndex:MIN((NSUInteger)40, shallow.length)]);
@@ -1574,6 +1591,18 @@ static NSString *DAVCustomMetadataValue(NSString *uri, NSString *name) {
     XCTAssertTrue([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"Shallow"] isDirectory:&isDirectory] && isDirectory, @"the collection itself is created");
     XCTAssertFalse([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"Shallow/member.txt"]], @"Depth: 0 must NOT copy members");
     XCTAssertFalse([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"Shallow/Inner"]], @"Depth: 0 must NOT copy member collections");
+
+    XCTAssertEqualObjects(DAVDeadPropertyBytes([dir stringByAppendingPathComponent:@"Shallow"]), properties);
+
+    // A failed property transfer must preserve an existing destination and remove the staging directory.
+    server.propertyCopyError = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOSPC userInfo:nil];
+    NSArray *const entries = [[fm contentsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)];
+    XCTAssertNotNil(entries);
+    NSString *const failed = SendRawRequest(server.port, @"COPY /Coll HTTP/1.1\r\nHost: localhost\r\nDestination: /Shallow\r\nDepth: 0\r\nOverwrite: T\r\n\r\n");
+    XCTAssertTrue(ReplyHasStatus(failed, 507), @"%@", failed);
+    XCTAssertEqualObjects([[fm contentsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)], entries);
+    XCTAssertEqualObjects(DAVDeadPropertyBytes([dir stringByAppendingPathComponent:@"Shallow"]), properties);
+    server.propertyCopyError = nil;
 
     // Depth: infinity and an absent header both still copy everything (§9.8.3 makes absent mean
     // infinity), which is what a naive fix that shallow-copied unconditionally would destroy.
@@ -1682,10 +1711,46 @@ static NSString *DAVCustomMetadataValue(NSString *uri, NSString *name) {
     NSString *reply = SendRawRequest(server.port, request);
     XCTAssertNotNil(reply);
     XCTAssertTrue(ReplyHasStatus(reply, 200), @"a well-formed LOCK should succeed, got: %@", reply);
-    XCTAssertTrue([reply containsString:@"<D:lockroot><D:href>http://localhost//a.txt</D:href></D:lockroot>"], @"lockroot not built from the Host header: %@", reply);
+    XCTAssertTrue([reply containsString:@"<D:lockroot><D:href>http://localhost/a.txt</D:href></D:lockroot>"], @"lockroot not built from the Host header: %@", reply);
 
     [server stop];
     [fm removeItemAtPath:dir error:NULL];
+}
+
+- (void)testDAVEncodedLockRootCanBeUsedInTaggedIf {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebDAVServer *const server = [self _davMetadataServerAtDirectory:dir];
+    NSString *const path = @"/Budget%20%231%25.txt";
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, path, @"one", @""), 201));
+    NSString *const body = @"<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    NSString *const request = [NSString stringWithFormat:@"LOCK %@ HTTP/1.1\r\nHost: localhost\r\nUser-Agent: WebDAVFS/3.0\r\nDepth: 0\r\nContent-Type: application/xml\r\nX-WebServerKit-LockToken: urn:uuid:BUDGET\r\nContent-Length: %lu\r\n\r\n%@", path, (unsigned long)body.length, body];
+    NSString *const reply = SendRawRequest(server.port, request);
+    NSString *const root = [@"http://localhost" stringByAppendingString:path];
+    NSString *const expected = [NSString stringWithFormat:@"<D:lockroot><D:href>%@</D:href></D:lockroot>", root];
+    XCTAssertTrue([reply containsString:expected], @"%@", reply);
+    NSString *const condition = [NSString stringWithFormat:@"If: <%@> (<urn:uuid:BUDGET>)\r\n", root];
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, path, @"two", condition), 204));
+    [server stop];
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:NULL];
+}
+
+- (void)testDAVLocksRespectVolumeCaseSensitivity {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebDAVServer *const server = [self _davMetadataServerAtDirectory:dir];
+    NSFileManager *const files = [NSFileManager defaultManager];
+    BOOL const distinct = ![files fileExistsAtPath:[dir stringByAppendingPathComponent:@"Folder"]];
+    if (distinct) {
+        XCTAssertTrue([files createDirectoryAtPath:[dir stringByAppendingPathComponent:@"Folder"] withIntermediateDirectories:NO attributes:nil error:NULL]);
+    }
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/folder/a.txt", @"one", @""), 201));
+    NSString *const body = @"<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    NSString *const request = [NSString stringWithFormat:@"LOCK /folder/a.txt HTTP/1.1\r\nHost: localhost\r\nUser-Agent: WebDAVFS/3.0\r\nDepth: 0\r\nContent-Type: application/xml\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)body.length, body];
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, request), 200));
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/folder/A.txt", @"two", @""), distinct ? 201 : 423));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"DELETE /Folder HTTP/1.1\r\nHost: localhost\r\n\r\n"), distinct ? 204 : 423));
+    XCTAssertTrue(ReplyHasStatus(DAVMetadataPut(server.port, @"/folder/a.txt", @"three", @""), 423));
+    [server stop];
+    [files removeItemAtPath:dir error:NULL];
 }
 
 // End to end: a WebDAV GET that reaches a file outside the share through a symlink

@@ -1,16 +1,20 @@
 # Resumable browser uploads
 
-The uploader page sends up to four files concurrently, one 1 MiB request per file
-at a time. Before starting, it hashes each selected file incrementally with SHA-256;
-this also identifies the exact file when the user selects it again after a reload.
+The uploader page sends up to four files concurrently, one request per file
+at a time. Each request carries up to 1 MiB, or less if the host configures a
+smaller limit. Before starting, the browser hashes each selected file incrementally
+with SHA-256 to identify it again when the user selects it after a reload.
 The implementation works on ordinary HTTP LAN pages without Web Crypto or persistent
 filesystem-access permissions. Hashing and upload reads use bounded slices.
 
 A disconnected browser waits and queries the server's confirmed offset before
 sending more data. It never treats bytes handed to the network as saved bytes.
-Repeated failures back off to 30 seconds and eventually show Retry. Authentication,
-permission, and capacity errors pause for user action. Closing the page leaves a
-saved session; select the same file in the same folder and browser origin to resume.
+Repeated failures back off to 30 seconds and eventually show Retry. The browser
+retries when other requests temporarily occupy the staging budget. Authentication,
+permission, and file size errors pause for user action. A definitive refusal of
+the initial creation releases the saved slot immediately. After a reload, select
+the same file in the same folder and browser origin to resume. To release a saved
+slot without the file, open **Manage saved uploads** and choose **Discard**.
 Private browsing or denied local storage limits recovery to the current page.
 
 Server sessions survive listener stop/start and recreation of the uploader with the
@@ -29,6 +33,8 @@ No cleanup can execute while the host app is suspended or terminated; it runs wh
 the app is executing again.
 
 Cancellation sends DELETE directly, even if the original POST has no reply yet.
+After a timeout or gateway failure the browser keeps the original key. It requests
+a cancellation marker on cleanup even if a retry subsequently succeeded.
 A late POST may already have published an empty file before DELETE reaches the
 server. Cancellation never removes a published file. When DELETE arrives first,
 the server retains an empty marker for the UUID and refuses delayed creation
@@ -144,14 +150,20 @@ asks the user to select the file again rather than silently publishing a duplica
 
 This is a tus 1.0 based application profile, not resumable WebDAV PUT. It supports
 creation, expiration and termination, with required destination metadata and an
-idempotency key. Clients must limit each PATCH to 1 MiB.
+idempotency key. Successful OPTIONS, POST, HEAD and PATCH responses advertise
+`Upload-Max-Chunk-Size` in bytes. Limit each PATCH to the advertised ceiling or
+1 MiB, whichever is smaller. The ceiling includes the host's per-file and
+in-flight limits. It stays constant while other uploads use the shared budget.
+Temporary contention returns 503 with `Retry-After`. Back off and check HEAD
+before sending the next chunk. A restarted listener can advertise a smaller
+ceiling on HEAD after a 413 response.
 
 | Request | Contract |
 | --- | --- |
 | `OPTIONS /uploads` | Capabilities, no session mutation. |
 | `POST /uploads` | No body. `Tus-Resumable: 1.0.0`, `Upload-Key` UUID, decimal `Upload-Length`, and `Upload-Metadata`. Returns 201 and relative `Location`. |
 | `HEAD /uploads/<key>` | Returns 200, `Upload-Offset`, `Upload-Length`, `Upload-Expires`, and `Cache-Control: no-store`. |
-| `PATCH /uploads/<key>` | `Content-Type: application/offset+octet-stream`, decimal `Upload-Offset`, and up to 1 MiB of bytes. Returns 204 and the new offset. |
+| `PATCH /uploads/<key>` | `Content-Type: application/offset+octet-stream`, decimal `Upload-Offset`, and up to `Upload-Max-Chunk-Size` bytes. Returns 204 and the new offset. |
 | `DELETE /uploads/<key>` | Returns 204 after deleting the session or receipt. Preserves the published file. Include `Upload-Cancel: 1` when a POST could still arrive. This also returns 204 for a missing key and blocks subsequent POSTs with 410 while the cancellation marker exists. |
 
 All session requests carry `Tus-Resumable: 1.0.0`. Metadata fields are `filename`,
@@ -179,6 +191,8 @@ The browser integration driver uses a newly launched headless Chrome, a local
 reverse proxy, and its own synthetic-data EnduranceHost. The proxy preserves a
 stable browser origin while the owned host process is restarted. Run it with the
 built host and test-only temporary-directory library; see `browser-probe.mjs --help`.
+It also checks discarding saved progress after a reload and completing two
+competing uploads under a 512 KiB staging limit after a temporary 503 response.
 It requires the `playwright` Node module and macOS Google Chrome. Set
 `WSK_PLAYWRIGHT_MODULE` to use a separately installed module, or
 `WSK_CHROME_EXECUTABLE` to select another Chromium executable.

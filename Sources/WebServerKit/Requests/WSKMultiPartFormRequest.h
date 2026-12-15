@@ -97,7 +97,8 @@ NS_ASSUME_NONNULL_BEGIN
  *
  *  @warning This temporary file will be automatically deleted when the
  *  WSKMultiPartFile is deallocated. If you want to preserve this file,
- *  you must move it to a different location beforehand.
+ *  you must move it to a different location beforehand. Retaining the file
+ *  object also retains its share of any configured in-flight upload budget.
  */
 @property (nonatomic, readonly) NSString *temporaryPath;
 

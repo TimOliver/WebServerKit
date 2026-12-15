@@ -77,11 +77,12 @@ class Host {
     this.waiters = [];
   }
 
-  async start() {
+  async start(stagingBytes = 0) {
     this.replies = [];
     this.child = spawn(this.options.host, [path.join(this.root, 'share'), path.join(this.root, 'dav')], {
       env: { ...process.env, TMPDIR: path.join(this.root, 'tmp') + '/',
         DYLD_INSERT_LIBRARIES: this.options.temporaryLibrary,
+        WSK_ENDURANCE_STAGING_BYTES: String(stagingBytes),
         WSK_ENDURANCE_RESUMABLE_DIRECTORY: path.join(this.root, 'sessions') },
       stdio: ['pipe', 'pipe', this.log.fd]
     });
@@ -269,6 +270,7 @@ class Proxy extends EventEmitter {
     upstream.on('response', reply => {
       upstreamResponse = reply;
       record.status = reply.statusCode;
+      if (reply.headers['retry-after']) record.retry_after = reply.headers['retry-after'];
       record.response_offset = reply.headers['upload-offset'] === undefined ? null : Number(reply.headers['upload-offset']);
       record.response_length = reply.headers['upload-length'] === undefined ? null : Number(reply.headers['upload-length']);
       const dropCreate = mode?.type === 'drop-create' && !mode.used && record.method === 'POST' &&
@@ -489,6 +491,63 @@ async function runRecovery(page, proxy, host, root, report) {
   await eventually('browser session records cleaned', () => page.evaluate(() =>
     Object.keys(localStorage).filter(key => key.startsWith('wsk-upload-v1:')).length === 0));
   report.scenarios.push({ name: 'cancellation removes the saved session', passed: true, key: deleted.key });
+
+  const discardItem = fixture('discard-after-reload.bin', 2 * MIB + 13, 71);
+  const discardStart = proxy.serial;
+  proxy.setMode({ type: 'hold', offset: MIB });
+  await selectFiles(page, [discardItem]);
+  await eventually('interrupted file held before discarding', () => proxy.held === 1, 45000);
+  const saved = report.requests.find(record => record.id > discardStart && record.method === 'POST' && record.url === '/uploads');
+  assert(saved);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await eventually('reload cancels held request', () => proxy.held === 0);
+  proxy.setMode(null);
+  proxy.release();
+  await page.locator('#upload-resume-hint summary').click();
+  const row = page.locator('#saved-uploads li').filter({ hasText: discardItem.name });
+  page.once('dialog', dialog => dialog.accept());
+  await row.getByRole('button', { name: 'Discard' }).click();
+  await eventually('discard without reselecting sends DELETE', () => report.requests.find(record =>
+    record.method === 'DELETE' && record.key === saved.key && record.status === 204));
+  await page.locator('#upload-resume-hint').waitFor({ state: 'hidden' });
+  await eventually('discard clears the browser record', () => page.evaluate(() =>
+    Object.keys(localStorage).filter(key => key.startsWith('wsk-upload-v1:')).length === 0));
+  assert.equal((await filesBelow(path.join(root, 'share'))).includes(discardItem.name), false);
+  report.scenarios.push({ name: 'discard after reload without reselecting the file', passed: true, key: saved.key });
+}
+
+async function runLimitedUploads(page, proxy, host, root, report) {
+  const limit = MIB / 2;
+  proxy.target = null;
+  await host.stop();
+  await host.start(limit);
+  proxy.target = host.port;
+  const after = proxy.serial;
+  const first = fixture('small-budget.bin', 2 * MIB, 73);
+  const second = fixture('competing.bin', MIB + 1, 79);
+  // Hold the first PATCH until its prefix is on disk. The other upload
+  // fits alone but should receive a temporary refusal while that space is in use.
+  proxy.setMode({ type: 'hold', offset: 0 });
+  await selectFiles(page, [first]);
+  const tmp = path.join(root, 'tmp');
+  await eventually('partial PATCH staged', async () => {
+    if (proxy.held !== 1) return false;
+    for (const name of await filesBelow(tmp)) {
+      if ((await fs.stat(path.join(tmp, name))).size > 0) return true;
+    }
+    return false;
+  });
+  proxy.setMode(null);
+  await selectFiles(page, [second]);
+  const busy = await eventually('retryable capacity refusal', () => report.requests.find(record =>
+    record.id > after && record.method === 'PATCH' && record.status === 503));
+  proxy.release();
+  assert.equal(busy.retry_after, '1');
+  await uploadFinished(page, root, [first, second]);
+  const patches = report.requests.filter(record => record.id > after && record.method === 'PATCH');
+  assert(patches.every(record => record.request_bytes <= limit));
+  assert(patches.some(record => record.key === busy.key && record.id > busy.id && record.status === 204));
+  report.scenarios.push({ name: 'two uploads share a 512 KiB staging limit', passed: true, limit });
 }
 
 if (process.argv.includes('--help')) {
@@ -560,7 +619,10 @@ try {
   await page.locator('#fileupload').waitFor();
   await normalFour(page, proxy, host, root, report, options.baseline);
   if (options.baseline) await runBaseline(page, proxy, root, report);
-  else await runRecovery(page, proxy, host, root, report);
+  else {
+    await runRecovery(page, proxy, host, root, report);
+    await runLimitedUploads(page, proxy, host, root, report);
+  }
   await page.screenshot({ path: report.screenshots.final, fullPage: true });
   await browser.close();
   browser = null;

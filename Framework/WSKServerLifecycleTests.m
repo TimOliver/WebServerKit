@@ -12,6 +12,35 @@
 
 #import "TestsSupport.h"
 
+@interface WSKOpenHookServer : WSKWebServer
+@property (nonatomic, copy) BOOL (^openHook)(WSKWebServer *);
+@property (nonatomic, strong) XCTestExpectation *ended;
+@property (nonatomic) NSUInteger closes;
+@end
+
+@implementation WSKOpenHookServer
+- (void)didEndConnection:(WSKConnection *)connection {
+    [super didEndConnection:connection];
+    [self.ended fulfill];
+}
+@end
+
+@interface WSKOpenHookConnection : WSKConnection
+@end
+
+@implementation WSKOpenHookConnection
+- (BOOL)open {
+    WSKOpenHookServer *const server = (WSKOpenHookServer *)self.server;
+    return [super open] && server.openHook(server);
+}
+
+- (void)close {
+    WSKOpenHookServer *const server = (WSKOpenHookServer *)self.server;
+    server.closes += 1;
+    [super close];
+}
+@end
+
 @interface WSKWebServer (WSKTimeoutOptionProbe)
 - (int)_createListeningSocket:(BOOL)useIPv6
                  localAddress:(const void *)address
@@ -955,6 +984,54 @@ static NSString *ReadOneReply(int fd) {
     XCTAssertEqual(invocations, (NSUInteger)1);
     XCTAssertTrue([SendRawRequest(server.port, @"GET /which HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") containsString:@"SESSION-TWO"]);
     [server stop];
+}
+
+- (void)testConnectionCanStopServerFromOpen {
+    WSKOpenHookServer *const server = [[WSKOpenHookServer alloc] init];
+    server.ended = [[XCTestExpectation alloc] initWithDescription:@"Stop returned and the connection ended"];
+    server.openHook = ^BOOL(WSKWebServer *owner) {
+        [owner stop];
+        return YES;
+    };
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionClass: [WSKOpenHookConnection class], WSKOption_ConnectionIdleTimeout: @0};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    int const fd = ConnectToLocalhostPort(server.port);
+    XCTAssertGreaterThanOrEqual(fd, 0);
+    // Bound the regression without querying the blocked state queue if stop deadlocks.
+    XCTWaiterResult const result = [XCTWaiter waitForExpectations:@[server.ended] timeout:3];
+    close(fd);
+    XCTAssertEqual(result, XCTWaiterResultCompleted);
+    if (result == XCTWaiterResultCompleted) {
+        XCTAssertFalse(server.isRunning);
+        XCTAssertEqual(server.closes, (NSUInteger)1);
+    }
+}
+
+- (void)testStopDoesNotWaitForAnOpenHookReadingServerState {
+    WSKOpenHookServer *const server = [[WSKOpenHookServer alloc] init];
+    XCTestExpectation *const entered = [self expectationWithDescription:@"Open hook entered"];
+    dispatch_semaphore_t const stopped = dispatch_semaphore_create(0);
+    server.ended = [self expectationWithDescription:@"Rejected connection released"];
+    server.openHook = ^BOOL(WSKWebServer *owner) {
+        [entered fulfill];
+        if (dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+            XCTFail(@"Stop waited for the connection hook");
+            return NO;
+        }
+        XCTAssertFalse(owner.isRunning);
+        XCTAssertNil(owner.serverURL);
+        return NO;
+    };
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionClass: [WSKOpenHookConnection class]};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    int const fd = ConnectToLocalhostPort(server.port);
+    XCTAssertGreaterThanOrEqual(fd, 0);
+    [self waitForExpectations:@[entered] timeout:3];
+    [server stop];
+    dispatch_semaphore_signal(stopped);
+    [self waitForExpectations:@[server.ended] timeout:3];
+    XCTAssertEqual(server.closes, (NSUInteger)0);
+    close(fd);
 }
 
 - (void)testStopClosesAcceptedSocketsBeforeTheirFirstRequest {

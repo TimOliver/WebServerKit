@@ -95,6 +95,26 @@
     return this.records().filter(function(record) { return !record.cancelled; }).length;
   };
 
+  // Only offer records without a row in this page. A reselected file can
+  // acquire its record while the user is looking at the saved uploads list.
+  Queue.prototype.interruptedRecords = function() {
+    var jobs = this.jobs;
+    return this.records().filter(function(record) {
+      return !record.cancelled && !jobs.some(function(job) {
+        return job.record && job.record.key === record.key;
+      });
+    });
+  };
+
+  Queue.prototype.discardSaved = function(key) {
+    var record = this.interruptedRecords().find(function(item) { return item.key === key; });
+    if (!record) return;
+    if (record.started || record.created) {
+      this.saveCleanup(record);
+      this.cleanup(record);
+    } else this.forget(record);
+  };
+
   Queue.prototype.state = function(job, label, progress) {
     job.label = label;
     if (progress !== undefined) job.progress = progress;
@@ -266,6 +286,7 @@
       // response lost during pagehide or an abrupt device suspension.
       this.save(job.record);
       job.needHead = !!job.record.created;
+      if (match && this.options.onclaim) this.options.onclaim();
     }
     if (!job.record.created) this.create(job);
     else if (job.needHead) this.head(job);
@@ -275,6 +296,12 @@
   Queue.prototype.acceptOffset = function(job, xhr, requireLength) {
     var offset = integer(xhr.getResponseHeader('Upload-Offset'));
     var length = integer(xhr.getResponseHeader('Upload-Length'));
+    var limit = xhr.getResponseHeader('Upload-Max-Chunk-Size');
+    if (limit !== null) {
+      var size = integer(limit);
+      if (!size) return false;
+      job.chunkSize = Math.min(size, CHUNK);
+    }
     if (offset === null || offset > job.record.size || ((requireLength || length !== null) && length !== job.record.size) ||
         xhr.getResponseHeader('Tus-Resumable') !== '1.0.0') return false;
     job.offset = offset;
@@ -318,11 +345,14 @@
         job.needHead = false;
         self.patch(job);
       } else {
-        // A definite refusal only resolves this attempt. It cannot erase a lost
-        // response from an earlier creation, which may still have made a session.
-        if (xhr.status !== 0 && !previouslyUncertain) {
-          job.record.createUncertain = false;
-          self.save(job.record);
+        // A first, definitive refusal needs no saved slot or DELETE. Retry will
+        // go through normal admission. A timeout or gateway error can precede
+        // delivery of the original POST, even if a later attempt is refused.
+        var refused = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 &&
+          xhr.status !== 409 && xhr.status !== 429) || xhr.status === 501;
+        if (refused && !previouslyUncertain) {
+          self.forget(job.record);
+          job.record = null;
         }
         if (xhr.status === 409) self.pause(job, 'The saved upload does not match the server session');
         else self.failedRequest(job, xhr);
@@ -330,11 +360,15 @@
     });
   };
 
-  Queue.prototype.head = function(job) {
+  Queue.prototype.head = function(job, rejectedSize) {
     var self = this;
     this.state(job, 'Checking saved progress');
     this.request(job, 'HEAD', '/uploads/' + job.record.key, {}, null, function(xhr) {
       if (xhr.status === 200 && self.acceptOffset(job, xhr, true)) {
+        if (rejectedSize && job.offset < job.file.size && (job.chunkSize || CHUNK) >= rejectedSize) {
+          self.pause(job, 'The server has reached its upload size or storage limit.');
+          return;
+        }
         job.needHead = false;
         self.patch(job);
       } else if (xhr.status === 404 || xhr.status === 410) {
@@ -351,7 +385,7 @@
     if (job.offset === job.file.size) { this.complete(job); return; }
     var self = this;
     var offset = job.offset;
-    var end = Math.min(offset + CHUNK, job.file.size);
+    var end = Math.min(offset + (job.chunkSize || CHUNK), job.file.size);
     this.state(job, 'Uploading', offset / job.file.size * 100);
     this.request(job, 'PATCH', '/uploads/' + job.record.key, {
       'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset)
@@ -360,6 +394,10 @@
         job.failures = 0;
         job.failureSince = null;
         self.patch(job);
+      } else if (xhr.status === 413) {
+        // A restarted listener may have a smaller staging budget. Retry only
+        // if HEAD confirms a smaller slice will fit.
+        self.head(job, end - offset);
       } else if (xhr.status === 204) self.pause(job, 'The server returned an unexpected upload offset');
       else self.failedRequest(job, xhr);
     });
@@ -391,6 +429,8 @@
     job.needHead = !!job.record.created;
     this.state(job, 'Waiting for server — progress saved', job.file.size ? job.offset / job.file.size * 100 : 0);
     var delay = Math.min(30000, 1000 * Math.pow(2, Math.min(job.failures - 1, 5)));
+    var retryAfter = integer(xhr.getResponseHeader('Retry-After'));
+    if (retryAfter) delay = Math.max(delay, Math.min(30, retryAfter) * 1000);
     // Four disconnected uploads should not continually reconnect in lockstep.
     delay += Math.floor(Math.random() * 250);
     job.timer = root.setTimeout(function() { self.advance(job); }, delay);

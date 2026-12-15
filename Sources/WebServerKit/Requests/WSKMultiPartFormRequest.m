@@ -57,7 +57,7 @@
 // parent, so a per-parser counter would let nesting multiply the real ceiling.
 @interface WSKMIMEStreamBudget : NSObject {
   @public
-    __weak WSKRequest *request;  // Owns the shared in-flight upload reservation
+    WSKUploadBudget *uploadBudget;
     NSUInteger maximumUploadSize;
     NSUInteger fileBytes;      // Total bytes staged across all file parts
     NSUInteger argumentBytes;  // Total bytes retained by argument parts so far
@@ -132,19 +132,36 @@ static NSData *_newlinesData = nil;
 
 @end
 
-@implementation WSKMultiPartFile
+@implementation WSKMultiPartFile {
+    // A handler can keep one file alive after releasing its request and siblings.
+    WSKUploadBudget *_uploadBudget;
+    NSUInteger _reservedBytes;
+}
 
-- (instancetype)initWithControlName:(NSString *_Nonnull)name contentType:(NSString *_Nonnull)type fileName:(NSString *_Nonnull)fileName temporaryPath:(NSString *_Nonnull)temporaryPath {
+- (instancetype)initWithControlName:(NSString *_Nonnull)name contentType:(NSString *_Nonnull)type fileName:(NSString *_Nonnull)fileName temporaryPath:(NSString *_Nonnull)temporaryPath budget:(WSKUploadBudget *_Nullable)budget {
     if ((self = [super initWithControlName:name contentType:type])) {
         _fileName = [fileName copy];
         _temporaryPath = [temporaryPath copy];
+        _uploadBudget = budget;
     }
 
     return self;
 }
 
+- (BOOL)_reserveBytes:(NSUInteger)length {
+    if (!_uploadBudget) {
+        return YES;
+    }
+    if (![_uploadBudget reserveBytes:length]) {
+        return NO;
+    }
+    _reservedBytes += length;
+    return YES;
+}
+
 - (void)dealloc {
     unlink([_temporaryPath fileSystemRepresentation]);
+    [_uploadBudget releaseBytes:_reservedBytes];
 }
 
 - (NSString *)description {
@@ -171,7 +188,7 @@ static NSData *_newlinesData = nil;
     NSString *_controlName;
     NSString *_fileName;
     NSString *_contentType;
-    NSString *_tmpPath;
+    WSKMultiPartFile *_currentFile;
     int _tmpFile;
     WSKMIMEStreamParser *_subParser;
     NSUInteger _depth;                          // Nesting level; 0 for the top-level parser, +1 per multipart/mixed
@@ -255,7 +272,6 @@ static NSData *_newlinesData = nil;
 - (void)dealloc {
     if (_tmpFile >= 0) {
         close(_tmpFile);
-        unlink([_tmpPath fileSystemRepresentation]);
     }
 }
 
@@ -322,8 +338,12 @@ static NSData *_newlinesData = nil;
 - (BOOL)_writeFileBytes:(const void *)bytes length:(NSUInteger)length {
     // Charge both streamed chunks and the final bytes of every file to
     // the same request, including files inside multipart/mixed parts.
-    if ((_budget->maximumUploadSize && (length > _budget->maximumUploadSize - _budget->fileBytes)) || ![_budget->request reserveUploadBytes:length]) {
+    if (_budget->maximumUploadSize && (length > _budget->maximumUploadSize - _budget->fileBytes)) {
         _failureCode = kWSKRequestBodyError_TooLarge;
+        return NO;
+    }
+    if (![_currentFile _reserveBytes:length]) {
+        _failureCode = kWSKRequestBodyError_ServerAtCapacity;
         return NO;
     }
 
@@ -366,7 +386,7 @@ static NSData *_newlinesData = nil;
         return YES;
     }
 
-    if (_tmpPath) {
+    if (_currentFile) {
         if (![self _writeFileBytes:_data.bytes length:dataLength]) {
             return NO;  // -dealloc closes and unlinks the incomplete file.
         }
@@ -376,12 +396,11 @@ static NSData *_newlinesData = nil;
 
         if (close(file) != 0) {
             _failureError = WSKMakePosixError(errno);
-            unlink([_tmpPath fileSystemRepresentation]);
             return NO;
         }
 
-        [_files addObject:[[WSKMultiPartFile alloc] initWithControlName:_controlName contentType:_contentType fileName:_fileName temporaryPath:_tmpPath]];
-        _tmpPath = nil;
+        [_files addObject:_currentFile];
+        _currentFile = nil;
     } else {
         if (_budget->argumentBytes + dataLength > WSKMaxInMemoryBodyLength()) {
             WSK_LOG_ERROR(@"Multipart form arguments retained in memory exceed the %lu byte limit", (unsigned long)WSKMaxInMemoryBodyLength());
@@ -436,7 +455,7 @@ static NSData *_newlinesData = nil;
                 _controlName = nil;
                 _fileName = nil;
                 _contentType = nil;
-                _tmpPath = nil;
+                _currentFile = nil;
                 _subParser = nil;
                 NSString *const headers = [[NSString alloc] initWithData:[_data subdataWithRange:NSMakeRange(0, range.location)] encoding:NSUTF8StringEncoding];
 
@@ -494,7 +513,7 @@ static NSData *_newlinesData = nil;
                         _tmpFile = open([path fileSystemRepresentation], O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
 
                         if (_tmpFile >= 0) {
-                            _tmpPath = [path copy];
+                            _currentFile = [[WSKMultiPartFile alloc] initWithControlName:_controlName contentType:_contentType fileName:_fileName temporaryPath:path budget:_budget->uploadBudget];
                         } else {
                             int const openErrno = errno;  // Logging can change the thread's errno.
                             // A full or unwritable temporary directory is an environment condition
@@ -561,12 +580,12 @@ static NSData *_newlinesData = nil;
 
             // Only a field must stay in memory. Drain confirmed bytes of
             // file parts, nested bodies and the ignored preamble.
-            if (_scanOffset && (_subParser || _tmpPath || (_state == kParserState_Start))) {
+            if (_scanOffset && (_subParser || _currentFile || (_state == kParserState_Start))) {
                 if (_subParser && ![_subParser appendBytes:_data.bytes length:_scanOffset]) {
                     return NO;
                 }
 
-                if (_tmpPath && ![self _writeFileBytes:_data.bytes length:_scanOffset]) {
+                if (_currentFile && ![self _writeFileBytes:_data.bytes length:_scanOffset]) {
                     return NO;
                 }
 
@@ -668,8 +687,8 @@ static NSData *_newlinesData = nil;
     NSString *const boundary = WSKExtractHeaderValueParameter(self.contentType, @"boundary");
 
     WSKMIMEStreamBudget *const budget = [[WSKMIMEStreamBudget alloc] init];
-    budget->request = self;
-    budget->maximumUploadSize = self.maximumUploadSize;
+    budget->uploadBudget = self.uploadBudget;
+    budget->maximumUploadSize = self.effectiveUploadLimit;
     _parser = [[WSKMIMEStreamParser alloc] initWithBoundary:boundary defaultControlName:nil arguments:_arguments files:_files depth:0 budget:budget];
 
     if (_parser == nil) {

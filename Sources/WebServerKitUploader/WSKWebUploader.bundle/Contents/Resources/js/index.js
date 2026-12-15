@@ -276,7 +276,25 @@ $(document).ready(function() {
     event.stopPropagation();
   });
   
+  function refreshSavedUploads() {
+    var records = uploadQueue.interruptedRecords();
+    var list = $('#saved-uploads').empty();
+    $('#upload-resume-hint').prop('hidden', records.length === 0);
+    records.forEach(function(record) {
+      var path = record.path + record.name;
+      var row = $('<li>').appendTo(list);
+      $('<button type="button" class="btn btn-default btn-xs">Discard</button>').click(function() {
+        if (window.confirm('Discard saved progress for "' + path + '"? This also cancels the upload if it is open in another tab.')) {
+          uploadQueue.discardSaved(record.key);
+          refreshSavedUploads();
+        }
+      }).appendTo(row);
+      $('<span>').text(' ' + path).appendTo(row);
+    });
+  }
+
   var uploadQueue = new WSKUploadQueue({
+    onclaim: refreshSavedUploads,
     onstate: function(job) {
       job.context.find('.upload-status').text(job.label);
       job.context.find('.button-retry').prop('hidden', !job.paused).toggle(!!job.paused);
@@ -289,13 +307,15 @@ $(document).ready(function() {
     onfinish: function(job, error) {
       job.context.remove();
       $('.uploading').toggle($('#uploads').children().length !== 0);
-      $('#upload-resume-hint').prop('hidden', uploadQueue.pendingCount() === 0);
+      refreshSavedUploads();
       if (error) _showError('Failed uploading "' + job.file.name + '" to "' + job.path + '"', 'Upload failed', error);
     }
   });
-  $('#upload-resume-hint').prop('hidden', uploadQueue.pendingCount() === 0);
+  refreshSavedUploads();
   window.addEventListener('pagehide', function() { uploadQueue.suspend(); });
-  window.addEventListener('pageshow', function(event) { if (event.persisted) uploadQueue.resume(); });
+  window.addEventListener('pageshow', function(event) {
+    if (event.persisted) { uploadQueue.resume(); refreshSavedUploads(); }
+  });
 
   // Keep the existing file picker/drop handling; the resumable queue owns all
   // network work so each of four files holds at most one connection at a time.

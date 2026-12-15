@@ -172,12 +172,18 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
            (error.code == ENOENT || error.code == ENOTDIR || error.code == EINVAL || error.code == ELOOP);
 }
 
+// Advertise the stable ceiling for a single PATCH. Other uploads may briefly
+// occupy part of the budget, which the connection handles as retryable pressure.
+static NSUInteger WSKResumeMaximumChunkSize(WSKRequest *request) {
+    NSUInteger const limit = request.effectiveUploadLimit;
+    return limit ? MIN(limit, WSKResumeChunkLimit) : WSKResumeChunkLimit;
+}
+
 @implementation WSKResumableFileRequest {
     NSUInteger _receivedResumeBytes;
 }
 - (NSUInteger)maximumBodyLength {
-    NSUInteger const limit = super.maximumBodyLength;
-    return limit ? MIN(limit, WSKResumeChunkLimit) : WSKResumeChunkLimit;
+    return WSKResumeMaximumChunkSize(self);
 }
 - (BOOL)open:(NSError **)error {
     if (self.contentLength != NSUIntegerMax && self.contentLength > self.maximumBodyLength) {
@@ -1144,6 +1150,7 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
         WSKResponse *const response = WSKResumeResponse(204);
         [response setValue:@"1.0.0" forAdditionalHeader:@"Tus-Version"];
         [response setValue:@"creation,expiration,termination" forAdditionalHeader:@"Tus-Extension"];
+        [response setValue:@(WSKResumeMaximumChunkSize(request)).stringValue forAdditionalHeader:@"Upload-Max-Chunk-Size"];
         NSUInteger const limit = request.maximumUploadSize;
         [response setValue:[@(limit ? MIN(limit, WSKResumeFileLimit) : WSKResumeFileLimit) stringValue] forAdditionalHeader:@"Tus-Max-Size"];
         return response;
@@ -1216,6 +1223,9 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
     // those refusals still carry the protocol's version and cache contract.
     [response setValue:@"1.0.0" forAdditionalHeader:@"Tus-Resumable"];
     [response setValue:@"no-store" forAdditionalHeader:@"Cache-Control"];
+    if (!deleting && response.statusCode >= 200 && response.statusCode < 300) {
+        [response setValue:@(WSKResumeMaximumChunkSize(request)).stringValue forAdditionalHeader:@"Upload-Max-Chunk-Size"];
+    }
     return response;
 }
 @end

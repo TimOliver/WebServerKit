@@ -66,7 +66,13 @@
       
       <div id="alerts"></div>
 
-      <p id="upload-resume-hint" class="text-muted" hidden>Select the same files in the same folder to resume interrupted uploads.</p>
+      <div id="upload-resume-hint" hidden>
+        <p class="text-muted">Select the same files in the same folder to resume interrupted uploads.</p>
+        <details>
+          <summary>Manage saved uploads</summary>
+          <ul id="saved-uploads" class="list-unstyled"></ul>
+        </details>
+      </div>
       
       <div class="btn-toolbar">
         <button type="button" class="btn btn-primary fileinput-button" id="upload-file">

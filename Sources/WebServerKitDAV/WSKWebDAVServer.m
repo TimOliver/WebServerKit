@@ -39,6 +39,7 @@
 #import <libxml/uri.h>
 #import <libxml/valid.h>
 #import <sys/xattr.h>
+#import <unistd.h>
 
 #import "WSKDataRequest.h"
 #import "WSKDataResponse.h"
@@ -463,10 +464,9 @@ static BOOL _SetDeadPropertiesAtPath(NSString *path, NSDictionary<NSString *, id
     return setxattr(filePath, [kDAVDeadPropertyAttribute UTF8String], data.bytes, data.length, 0, 0) == 0;
 }
 
-// A PUT changes content, not the resource's dead properties (including DAV:displayname).
-// Copy the stored bytes without decoding/re-encoding: even an attribute an older build or
-// another application wrote must survive. Unlike the lenient PROPFIND reader, a read failure
-// here must refuse the PUT, otherwise a successful replacement would silently erase metadata.
+// PUT and depth-zero collection COPY both stage a new item that must inherit the original
+// resource's dead properties (including DAV:displayname). Preserve the stored bytes exactly,
+// including attributes written by another application. A read failure must abort publication.
 // Called with _resourceMutationLock held, before anything at the destination is changed.
 - (BOOL)_copyDeadPropertiesAtPath:(NSString *)path toPath:(NSString *)stagingPath error:(NSError **)error {
     const char *const attribute = [kDAVDeadPropertyAttribute UTF8String];
@@ -1002,15 +1002,18 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
 }
 
 static NSString *_LockKey(NSString *path) {
-    // A case-only alias on a case-insensitive share must not bypass the lock.
-    return path.precomposedStringWithCanonicalMapping.lowercaseString;
+    // The containing directory determines whether two spellings name the same entry.
+    // It also survives DELETE and MOVE when their locks are purged. If the volume
+    // cannot report its behavior, keep protecting case-only aliases conservatively.
+    NSString *const normalized = path.precomposedStringWithCanonicalMapping;
+    return pathconf(path.stringByDeletingLastPathComponent.fileSystemRepresentation, _PC_CASE_SENSITIVE) > 0 ? normalized : normalized.lowercaseString;
 }
 
 - (void)_removeLocksAtPath:(NSString *)path includeRoot:(BOOL)includeRoot {
     NSString *const key = _LockKey(path);
     @synchronized(_locks) {
         for (NSString *item in _locks.allKeys) {
-            if ((includeRoot && [item isEqualToString:key]) || _PathIsInsideDirectoryOnDisk(item, key)) {
+            if ((includeRoot && [item isEqualToString:key]) || WSKPathIsInsideDirectory(item, key)) {
                 [_locks removeObjectForKey:item];
             }
         }
@@ -1121,7 +1124,7 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
         BOOL const membership = recursive || [request.method isEqualToString:@"MKCOL"] ||
                                 ([request.method isEqualToString:@"PUT"] && ![[NSFileManager defaultManager] fileExistsAtPath:write]);
         for (NSString *item in locks) {
-            BOOL const affects = [item isEqualToString:key] || (recursive && _PathIsInsideDirectoryOnDisk(item, key)) ||
+            BOOL const affects = [item isEqualToString:key] || (recursive && WSKPathIsInsideDirectory(item, key)) ||
                                  (membership && [item isEqualToString:key.stringByDeletingLastPathComponent]);
             if (affects && ![submitted containsObject:(NSString *_Nonnull)locks[item].token]) {
                 return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Locked message:@"A DAV lock token is required"];
@@ -1552,7 +1555,8 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
 }
 
 - (WSKResponse *)performMKCOL:(WSKDataRequest *)request {
-    if ([request hasBody] && (request.contentLength > 0)) {
+    // Chunked requests have no declared length. The decoded bytes decide whether a body was supplied.
+    if (request.data.length > 0) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_UnsupportedMediaType message:@"Unexpected request body for MKCOL method"];
     }
 
@@ -1992,6 +1996,10 @@ static NSString *_ScanCodedURL(NSScanner *scanner) {
 
                 return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden underlyingError:error message:@"Failed copying \"%@\" to \"%@\"", srcRelativePath, dstRelativePath];
             }
+            if (![self _copyDeadPropertiesAtPath:srcAbsolutePath toPath:writePath error:&error]) {
+                [fileManager removeItemAtPath:writePath error:NULL];
+                return [WSKErrorResponse responseWithServerError:WSKServerErrorStatusCodeForError(error) underlyingError:error message:@"Failed copying DAV properties for \"%@\"", srcRelativePath];
+            }
         } else {
             if (![fileManager copyItemAtPath:srcAbsolutePath toPath:writePath error:&error]) {
                 [fileManager removeItemAtPath:writePath error:NULL];  // A failed tree copy leaves a partial tree behind.
@@ -2288,7 +2296,9 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
             if (properties & kDAVProperty_LockDiscovery) {
                 WSKDAVLock *lock = nil;
                 @synchronized(_locks) {
-                    lock = _locks[_LockKey(metadataPath)];
+                    if (_locks.count) {
+                        lock = _locks[_LockKey(metadataPath)];
+                    }
                 }
                 if (lock.expires <= NSProcessInfo.processInfo.systemUptime) {
                     lock = nil;
@@ -2865,7 +2875,8 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
             lock.token = testToken;
         }
 #endif
-        lock.root = [NSString stringWithFormat:@"http://%@/%@", host, request.path];
+        // Tagged If headers must be able to use the returned URI verbatim.
+        lock.root = [NSString stringWithFormat:@"http://%@%@", host, _DAVResourceHref(WSKNormalizePath(request.path))];
     }
 
     NSString *const timeout = request.headers[@"Timeout"];

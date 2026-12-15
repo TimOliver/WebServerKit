@@ -10,6 +10,36 @@
 
 @implementation WSKResponseTests
 
+- (void)testInformationalHandlerResultCannotEndAnExchange {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    [server addDefaultHandlerForMethod:@"GET" requestClass:[WSKRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+        WSKResponse *const response = [WSKDataResponse responseWithText:@"discard this body"];
+        response.statusCode = request.path.lastPathComponent.integerValue;
+        return response;
+    }];
+    [server addDefaultHandlerForMethod:@"POST" requestClass:[WSKDataRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+        return [WSKDataResponse responseWithText:@"accepted"];
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionKeepAliveTimeout: @1};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    for (NSNumber *status in @[@100, @101, @(kWSKHTTPStatusCode_Processing), @103, @199]) {
+        for (NSString *policy in @[@"close", @"keep-alive"]) {
+            NSString *const request = [NSString stringWithFormat:@"GET /%@ HTTP/1.1\r\nHost: localhost\r\nConnection: %@\r\n\r\n", status, policy];
+            NSString *const reply = SendRawRequest(server.port, request);
+            XCTAssertTrue(ReplyHasStatus(reply, 500), @"%@", reply);
+            XCTAssertTrue([reply.lowercaseString containsString:@"\r\nconnection: close\r\n"]);
+            XCTAssertTrue([reply hasSuffix:@"\r\n\r\n"]);
+        }
+    }
+
+    // The protocol's real interim response still precedes a final result.
+    NSString *const reply = SendRawRequest(server.port, @"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nA");
+    XCTAssertTrue(ReplyHasStatus(reply, 100), @"%@", reply);
+    XCTAssertTrue([reply containsString:@"\r\n\r\nHTTP/1.1 200 "], @"%@", reply);
+    XCTAssertTrue([reply hasSuffix:@"\r\n\r\naccepted"], @"%@", reply);
+    [server stop];
+}
+
 // A filename containing a bare CR/LF must not reach the Content-Disposition value (a raw
 // control char makes CFNetwork drop the whole header, serving the file inline), and
 // downloads must carry X-Content-Type-Options: nosniff.

@@ -996,8 +996,7 @@ static inline NSString *_EncodeBase64(NSString *string) {
                     return;
                 }
 
-                WSKConnection *const connection = [(WSKConnection *)[self->_connectionClass alloc] initWithServer:self localAddress:localAddress remoteAddress:remoteAddress socket:socket];  // Connection will automatically retain itself while opened
-                [connection self];                                                                                                                                                            // Prevent compiler from complaining about unused variable / useless statement
+                [self->_connectionClass acceptSocket:socket forServer:self localAddress:localAddress remoteAddress:remoteAddress];
                 dispatch_sync(self->_syncQueue, ^{
                     self->_reservedConnections -= 1;
                 });

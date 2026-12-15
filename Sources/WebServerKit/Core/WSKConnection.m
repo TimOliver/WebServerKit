@@ -307,6 +307,7 @@ static void _PerformOnConnectionQueue(dispatch_queue_t queue, dispatch_block_t b
     dispatch_source_t _lingerTimer;  // Nil unless lingering; on _connectionQueue only
 
 #ifdef __WEBSERVERKIT_ENABLE_TESTING__
+    BOOL _recordingEnabled;
     NSUInteger _connectionIndex;
     NSString *_requestPath;
     int _requestFD;
@@ -1160,6 +1161,13 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
 
     if (response) {
         response = [self overrideResponse:response forRequest:_request];
+        // A handler completes the request exactly once. A 1xx alone would leave
+        // the client waiting for a final response, even across connection reuse.
+        // The protocol's own 100 Continue is sent separately during the body read.
+        if (response.statusCode >= 100 && response.statusCode < 200) {
+            WSK_LOG_ERROR(@"Invalid final response status %ld on socket %i", (long)response.statusCode, _socket);
+            response = nil;  // Use the same closing 500 as a missing response.
+        }
     }
 
     if (response) {
@@ -1655,12 +1663,19 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
                             // when other requests consume the remaining staging capacity.
                             NSUInteger const limit = self->_request.maximumBodyLength;
                             NSUInteger const length = self->_request.contentLength;
-                            BOOL const exceedsBudget = self->_uploadBudget && [self->_request isKindOfClass:[WSKFileRequest class]] &&
-                                                       length > self->_uploadBudget.remainingBytes;
-                            if (length != NSUIntegerMax && !self->_request.hasEncodedBody && ((limit && length > limit) || exceedsBudget)) {
-                                self->_requestReceived = YES;
-                                [self _finishProcessingRequest:[WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_RequestEntityTooLarge]];
-                                return;
+                            if (length != NSUIntegerMax && !self->_request.hasEncodedBody) {
+                                if (limit && length > limit) {
+                                    self->_requestReceived = YES;
+                                    [self _finishProcessingRequest:[WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_RequestEntityTooLarge]];
+                                    return;
+                                }
+
+                                // The file fits on an idle listener. Other live uploads
+                                // can temporarily leave less space than this request needs.
+                                if (self->_uploadBudget && [self->_request isKindOfClass:[WSKFileRequest class]] && length > self->_uploadBudget.remainingBytes) {
+                                    [self abortRequest:self->_request withStatusCode:kWSKHTTPStatusCode_ServiceUnavailable];
+                                    return;
+                                }
                             }
 
                             // Everything past the header block, trimmed to the body this request
@@ -1836,36 +1851,51 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
         WSK_LOG_DEBUG(@"Did open connection on socket %i", _socket);
 
         _keepAliveTimeout = server.connectionKeepAliveTimeout;
-        NSTimeInterval const idleTimeout = server.connectionIdleTimeout;
-        _idleTimeout = idleTimeout;
-
-        if (idleTimeout > 0.0) {
-            _idleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _connectionQueue);
-            uint64_t const interval = (uint64_t)(idleTimeout * (NSTimeInterval)NSEC_PER_SEC);
-            dispatch_source_set_timer(_idleTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, interval / 10);
-            __weak WSKConnection *weakSelf = self;  // A strong capture would cycle through the source's handler and keep the connection alive forever
-            dispatch_source_set_event_handler(_idleTimer, ^{
-                [weakSelf _checkIdleTimeout];
-            });
-            dispatch_resume(_idleTimer);
-        }
-
+        _idleTimeout = server.connectionIdleTimeout;
+#ifdef __WEBSERVERKIT_ENABLE_TESTING__
+        _recordingEnabled = server.recordingEnabled;
+#endif
         [_server willStartConnection:self];
+    }
+    return self;
+}
 
-        if (![self open]) {
-            // Don't close here: returning nil deallocates self immediately and -dealloc is
-            // the sole owner of the descriptor. Closing twice would, once the number has
-            // been recycled by a concurrent accept on the other address family, tear down
-            // an unrelated live connection.
-            return nil;
-        }
+// Snapshot configuration and count the socket before the listener releases its
+// reservation. The overridable -open and -close hooks may enter the state queue,
+// where -stop waits for this accept callback to return.
++ (void)acceptSocket:(CFSocketNativeHandle)socket forServer:(WSKWebServer *)server localAddress:(NSData *)localAddress remoteAddress:(NSData *)remoteAddress {
+    __block WSKConnection *connection = [[self alloc] initWithServer:server localAddress:localAddress remoteAddress:remoteAddress socket:socket];
+    if (connection) {
+        dispatch_async(connection->_connectionQueue, ^{
+            [connection _openConnection];
+            // Transfer the last release too, even if the hook finishes before
+            // the accept callback returns. Only -dealloc closes the descriptor.
+            connection = nil;
+        });
+    }
+}
 
-        _opened = YES;
-        [_listenerRun registerConnection:self];
-        [self _readRequestHeaders];
+- (void)_openConnection {
+    if (_listenerRun.isRevoked || ![self open]) {
+        return;
+    }
+    _opened = YES;
+    [_listenerRun registerConnection:self];
+    if (_listenerRun.isRevoked) {
+        return;  // The hook itself may have stopped this listener.
     }
 
-    return self;
+    if (_idleTimeout > 0.0) {
+        _idleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _connectionQueue);
+        uint64_t const interval = (uint64_t)(_idleTimeout * (NSTimeInterval)NSEC_PER_SEC);
+        dispatch_source_set_timer(_idleTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, interval / 10);
+        __weak WSKConnection *weakSelf = self;
+        dispatch_source_set_event_handler(_idleTimer, ^{
+            [weakSelf _checkIdleTimeout];
+        });
+        dispatch_resume(_idleTimer);
+    }
+    [self _readRequestHeaders];
 }
 
 - (NSString *)localAddressString {
@@ -2673,7 +2703,7 @@ static inline NSUInteger _ScanHexNumber(const void *bytes, NSUInteger size) {
 - (BOOL)open {
 #ifdef __WEBSERVERKIT_ENABLE_TESTING__
 
-    if (_server.recordingEnabled) {
+    if (_recordingEnabled) {
         _connectionIndex = atomic_fetch_add(&_connectionCounter, 1) + 1;
 
         _requestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSProcessInfo processInfo] globallyUniqueString]];
@@ -3132,6 +3162,9 @@ static inline BOOL _CompareResources(NSString *responseETag, NSString *requestET
     WSK_DCHECK((statusCode >= 400) && (statusCode < 600));
     _requestReceived = YES;  // Reading is over either way; only the error response remains
     [self _initializeResponseHeadersWithStatusCode:statusCode];
+    if (statusCode == kWSKHTTPStatusCode_ServiceUnavailable) {
+        CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Retry-After"), CFSTR("1"));
+    }
     [self writeHeadersWithCompletionBlock:^(BOOL success) {
         if (success) {
             [self _beginLingeringCloseIfNeeded];

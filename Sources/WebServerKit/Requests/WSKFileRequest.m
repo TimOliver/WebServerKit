@@ -34,7 +34,7 @@
 @implementation WSKFileRequest {
     int _file;
     BOOL _ownsTemporaryFile;
-    NSUInteger _writtenBytes;
+    NSUInteger _reservedBytes;
 }
 
 - (instancetype)initWithMethod:(NSString *)method url:(NSURL *)url headers:(NSDictionary<NSString *, NSString *> *)headers path:(NSString *)path query:(NSDictionary<NSString *, NSString *> *)query {
@@ -50,10 +50,11 @@
     if (_ownsTemporaryFile) {
         unlink([_temporaryPath fileSystemRepresentation]);
     }
+    [self.uploadBudget releaseBytes:_reservedBytes];
 }
 
 - (NSUInteger)maximumBodyLength {
-    return self.maximumUploadSize;
+    return self.effectiveUploadLimit;
 }
 
 - (BOOL)open:(NSError **)error {
@@ -78,9 +79,9 @@
 - (BOOL)writeData:(NSData *)data error:(NSError **)error {
     // Count decoded bytes here too. Chunked bodies have no size hint and a
     // compressed Content-Length does not describe what lands on disk.
-    NSUInteger const limit = self.maximumUploadSize;
+    NSUInteger const limit = self.effectiveUploadLimit;
 
-    if ((limit && ((_writtenBytes > limit) || (data.length > limit - _writtenBytes))) || ![self reserveUploadBytes:data.length]) {
+    if (limit && ((_reservedBytes > limit) || (data.length > limit - _reservedBytes))) {
         if (error) {
             *error = [NSError errorWithDomain:kWSKErrorDomain code:kWSKRequestBodyError_TooLarge userInfo:@{NSLocalizedDescriptionKey: @"File exceeds the upload size limit"}];
         }
@@ -88,6 +89,14 @@
         return NO;
     }
 
+    if (self.uploadBudget && ![self.uploadBudget reserveBytes:data.length]) {
+        if (error) {
+            *error = [NSError errorWithDomain:kWSKErrorDomain code:kWSKRequestBodyError_ServerAtCapacity userInfo:@{NSLocalizedDescriptionKey: @"Upload staging space is busy"}];
+        }
+        return NO;
+    }
+    // A short or failed write still owns the whole reservation until cleanup.
+    _reservedBytes += data.length;
     const uint8_t *bytes = data.bytes;
     size_t remaining = data.length;
 
@@ -120,7 +129,6 @@
             return NO;
         }
 
-        _writtenBytes += (NSUInteger)result;
         bytes += result;
         remaining -= (size_t)result;
     }

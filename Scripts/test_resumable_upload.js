@@ -154,6 +154,7 @@ function browser(server, storage = new Storage(), intercept) {
   });
   return {
     queue, root, storage, states, errors, done,
+    get now() { return clock; },
     get active() { return active; }, get maximum() { return maximum; }, get pendingTimers() { return timers.size; },
     step,
     run(until = () => false, limit = 10000) {
@@ -298,10 +299,8 @@ for (const status of [0, 401, 403, 413, 501]) {
   assert.equal(b.queue.jobs.length, 0);
 }
 
-// A definitely refused creation has no uncertain predecessor to discover. DELETE
-// can confirm absence directly; repeatedly POSTing a refused request would strand
-// cleanup records and eventually exhaust the browser's saved-session allowance.
-for (const status of [413, 501]) {
+// A definitely refused creation needs neither a saved record nor a DELETE.
+for (const status of [400, 401, 403, 413, 501]) {
   const server = new Server();
   let posts = 0, deletes = 0;
   const b = browser(server, undefined, (request, actual) => {
@@ -311,11 +310,55 @@ for (const status of [413, 501]) {
   });
   const job = b.queue.add(file('refused.bin', 5), '/'); b.run();
   assert.equal(job.paused, true);
+  assert.equal(b.storage.length, 0);
   job.cancel(); b.run();
   assert.equal(posts, 1);
-  assert.equal(deletes, 1);
+  assert.equal(deletes, 0);
   assert.equal(b.storage.length, 0);
   assert.equal(b.queue.jobs.length, 0);
+}
+
+// A whole batch of refused files cannot exclude a permitted upload. A paused
+// row still supports explicit retry after the user fixes the permission.
+{
+  const server = new Server(), storage = new Storage();
+  let refused = true;
+  const b = browser(server, storage, (request, actual) => refused ? { status: 403 } : actual.respond(request));
+  const jobs = Array.from({length: 32}, (_, i) => b.queue.add(file('refused-' + i, 5), '/'));
+  b.run();
+  assert.ok(jobs.every(job => job.paused));
+  assert.equal(b.queue.pendingCount(), 0);
+  assert.equal(server.created, 0);
+  refused = false;
+  jobs[0].retry(); b.run();
+  assert.equal(b.done.length, 1);
+  const restored = browser(server, storage);
+  restored.queue.add(file('allowed.bin', 6), '/'); restored.run();
+  assert.equal(restored.done.length, 1);
+  assert.equal(storage.length, 0);
+}
+
+// Discard an interrupted upload without reselecting the original. A stale
+// action for a record that was just claimed cannot cancel an active transfer.
+{
+  const server = new Server(), storage = new Storage(), first = browser(server, storage);
+  const original = file('resume.bin', 4);
+  const resumed = first.queue.add(original, '/');
+  const discarded = first.queue.add(file('discard.bin', 5), '/');
+  first.run(() => server.created === 2);
+  first.queue.suspend();
+  const next = browser(server, storage);
+  assert.equal(next.queue.interruptedRecords().length, 2);
+  next.queue.add(original, '/');
+  next.run(() => next.queue.interruptedRecords().length === 1);
+  next.queue.discardSaved(resumed.record.key);
+  next.queue.discardSaved(discarded.record.key);
+  next.run();
+  assert.equal(next.done.length, 1);
+  assert.deepEqual(server.completed, [original.bytes]);
+  assert.equal(server.sessions.size, 0);
+  assert.equal(server.created, 2);
+  assert.equal(storage.length, 0);
 }
 
 // A later definite refusal must not erase an earlier lost creation response.
@@ -344,18 +387,63 @@ for (const status of [413, 501]) {
   assert.equal(server.requests.filter(request => request.method === 'PATCH').length, 0);
 }
 
-// A lost first POST may arrive even after a successful retry and cleanup.
-{
+// A lost first POST may arrive even after a successful retry and cleanup, or
+// after a gateway timeout prompted the user to cancel the file.
+for (const status of [0, 408, 502, 503, 504]) for (const cancel of [true, false]) {
   const server = new Server();
   let delayed;
   const b = browser(server, undefined, (request, actual) => {
-    if (!delayed && request.method === 'POST') { delayed = request; return { status: 0 }; }
+    if (!delayed && request.method === 'POST') { delayed = request; return { status }; }
     return actual.respond(request);
   });
-  b.queue.add(file('once.txt', 0), '/'); b.run();
-  assert.equal(server.completed.length, 1);
+  const job = b.queue.add(file('once.txt', 0), '/');
+  b.run(() => !!delayed);
+  if (cancel) job.cancel();
+  b.run();
+  assert.equal(server.completed.length, cancel ? 0 : 1);
   assert.equal(server.respond(delayed).status, 410);
-  assert.equal(server.completed.length, 1);
+  assert.equal(server.completed.length, cancel ? 0 : 1);
+  assert.equal(b.storage.length, 0);
+}
+
+// Follow a smaller ceiling, back off for contention, then reconcile with HEAD.
+// The shared budget does not change how much data was already acknowledged.
+{
+  const server = new Server(), sizes = [];
+  const b = browser(server, undefined, (request, actual) => {
+    if (request.method === 'PATCH') {
+      sizes.push(request.body.size);
+      if (sizes.length === 2) return { status: 503, headers: { 'Retry-After': '3' } };
+    }
+    const result = actual.respond(request);
+    if (request.method === 'POST' || request.method === 'HEAD') result.headers['Upload-Max-Chunk-Size'] = String(CHUNK / 2);
+    return result;
+  });
+  const item = file('small-budget.bin', CHUNK * 2);
+  b.queue.add(item, '/'); b.run();
+  assert.deepEqual(sizes, Array(5).fill(CHUNK / 2));
+  assert.ok(b.now >= 3000);
+  assert.equal(server.requests.filter(r => r.method === 'HEAD').length, 1);
+  assert.deepEqual(server.completed, [item.bytes]);
+}
+
+// A restart can lower the limit between PATCHes. A permanent 413 with no
+// smaller advertised size must pause rather than retrying the same chunk.
+for (const shrunk of [false, true]) {
+  const server = new Server(), sizes = [];
+  const b = browser(server, undefined, (request, actual) => {
+    if (request.method === 'PATCH') {
+      sizes.push(request.body.size);
+      if (sizes.length === 2) return { status: 413 };
+    }
+    const result = actual.respond(request);
+    if (request.method === 'HEAD' && shrunk) result.headers['Upload-Max-Chunk-Size'] = '3';
+    return result;
+  });
+  const job = b.queue.add(file('changed-limit.bin', CHUNK + 5), '/'); b.run();
+  assert.deepEqual(sizes, shrunk ? [CHUNK, 5, 3, 2] : [CHUNK, 5]);
+  assert.equal(server.completed.length, shrunk ? 1 : 0);
+  if (!shrunk) assert.equal(job.paused, true);
 }
 
 // Failed receipt cleanup uses a separate bounded budget. Restoring connectivity

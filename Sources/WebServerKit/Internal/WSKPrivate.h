@@ -204,7 +204,7 @@ typedef NS_ENUM(NSInteger, WSKRequestBodyErrorCode) {
     kWSKRequestBodyError_Unspecified = -1,  // What every one of these errors used to be
     kWSKRequestBodyError_Malformed = 1,     // The client's framing or encoding is wrong -> 400
     kWSKRequestBodyError_TooLarge,          // A per-request size cap was exceeded -> 413
-    kWSKRequestBodyError_ServerAtCapacity,  // The process-wide in-memory ceiling is full -> 503
+    kWSKRequestBodyError_ServerAtCapacity,  // Memory or staging capacity is temporarily exhausted -> 503
     kWSKRequestBodyError_Internal,          // Ours, not the client's -> 500
 };
 
@@ -231,9 +231,12 @@ extern NSString *WSKComputeMD5Digest(NSString *format, ...) NS_FORMAT_FUNCTION(1
 extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL includeService);
 
 @interface WSKUploadBudget : NSObject
+@property (nonatomic, readonly) NSUInteger limit;
 @property (nonatomic, readonly) NSUInteger usedBytes;
 @property (nonatomic, readonly) NSUInteger remainingBytes;
 - (instancetype)initWithLimit:(NSUInteger)limit;
+- (BOOL)reserveBytes:(NSUInteger)bytes;
+- (void)releaseBytes:(NSUInteger)bytes;
 @end
 
 // One independent admission and authentication lifetime per pair of listening sockets.
@@ -245,7 +248,7 @@ extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL include
 
 @interface WSKConnection ()
 - (void)closeIfWaitingForRequest;
-- (instancetype)initWithServer:(WSKWebServer *)server localAddress:(NSData *)localAddress remoteAddress:(NSData *)remoteAddress socket:(CFSocketNativeHandle)socket;
++ (void)acceptSocket:(CFSocketNativeHandle)socket forServer:(WSKWebServer *)server localAddress:(NSData *)localAddress remoteAddress:(NSData *)remoteAddress;
 @end
 
 @interface WSKWebServer ()
@@ -278,7 +281,8 @@ extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL include
 @interface WSKRequest ()
 @property (nonatomic) NSUInteger maximumUploadSize;
 @property (nonatomic, nullable) WSKUploadBudget *uploadBudget;
-- (BOOL)reserveUploadBytes:(NSUInteger)bytes;
+// Maximum staged file bytes for one request on an otherwise idle listener.
+@property (nonatomic, readonly) NSUInteger effectiveUploadLimit;
 @property (nonatomic, copy, nullable) NSArray<NSString *> *allowedOrigins;
 @property (nonatomic, copy, nullable) NSString *effectiveAuthority;
 @property (nonatomic, readonly) NSString *logPath;

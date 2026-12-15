@@ -1,7 +1,7 @@
 HTTP/1.1 200 OK
 Lock-Token: <urn:uuid:CD24F78B-42E4-4357-98CA-94F47DCF0818>
 Cache-Control: no-cache
-Content-Length: 522
+Content-Length: 525
 Content-Type: application/xml; charset="utf-8"
 Connection: Close
 Server: WebServerKit
@@ -16,7 +16,7 @@ Date: Sat, 12 Apr 2014 05:11:26 GMT
 <D:owner><D:href>http://www.apple.com/webdav_fs/</D:href></D:owner>
 <D:timeout>Second-600</D:timeout>
 <D:locktoken><D:href>urn:uuid:CD24F78B-42E4-4357-98CA-94F47DCF0818</D:href></D:locktoken>
-<D:lockroot><D:href>http://localhost:8080//PDF Reports/Test File.txt</D:href></D:lockroot>
+<D:lockroot><D:href>http://localhost:8080/PDF%20Reports/Test%20File.txt</D:href></D:lockroot>
 </D:activelock>
 </D:lockdiscovery>
 </D:prop>

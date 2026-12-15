@@ -122,7 +122,8 @@ typedef void (^WSKBodyReaderCompletionBlock)(NSData *_Nullable data, NSError *_N
 @property (nonatomic) NSUInteger contentLength;
 
 /**
- *  Sets the HTTP status code for the response.
+ *  Sets the final HTTP status code for the response. A handler returning
+ *  an informational (1xx) status causes a 500 response.
  *
  *  The default value is 200 i.e. "OK".
  */

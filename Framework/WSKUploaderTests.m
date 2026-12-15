@@ -581,6 +581,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         XCTAssertTrue(ReplyHasStatus(discovery, 204), @"%@", discovery);
         XCTAssertEqualObjects(WSKUploadReplyHeader(discovery, @"Tus-Resumable"), @"1.0.0");
         XCTAssertEqualObjects(WSKUploadReplyHeader(discovery, @"Tus-Version"), @"1.0.0");
+        XCTAssertEqualObjects(WSKUploadReplyHeader(discovery, @"Upload-Max-Chunk-Size"), @"1048576");
         NSString *const extensions = WSKUploadReplyHeader(discovery, @"Tus-Extension");
         XCTAssertTrue([extensions containsString:@"creation"]);
         XCTAssertTrue([extensions containsString:@"termination"]);
@@ -625,6 +626,42 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Cache-Control"), @"no-store");
             XCTAssertTrue([head hasSuffix:@"\r\n\r\n"]);
         }
+    } @finally {
+        [server stop];
+        [fm removeItemAtPath:root error:NULL];
+    }
+}
+
+- (void)testResumableUploadAdvertisesTheCurrentChunkLimitAcrossRestarts {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    WSKResumableHookUploader *const server = WSKUploadServerAtRoot(root);
+    NSMutableDictionary *const options = [@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_MaxInFlightUploadSize: @3, WSKOption_MaxUploadSize: @8} mutableCopy];
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    @try {
+        NSString *const discovery = WSKUploadSessionRequest(server.port, @"OPTIONS", @"/uploads", @{}, nil);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(discovery, @"Tus-Max-Size"), @"8");
+        XCTAssertEqualObjects(WSKUploadReplyHeader(discovery, @"Upload-Max-Chunk-Size"), @"3");
+        NSString *const created = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"budget.txt", @"abcdef");
+        XCTAssertTrue(ReplyHasStatus(created, 201), @"%@", created);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(created, @"Upload-Max-Chunk-Size"), @"3");
+        NSString *const location = WSKUploadReplyHeader(created, @"Location");
+        XCTAssertNotNil(location);
+        if (!location) return;
+        XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, location, 0, @"abcd"), 413));
+        NSString *const first = WSKPatchUpload(server.port, location, 0, @"abc");
+        XCTAssertTrue(ReplyHasStatus(first, 204), @"%@", first);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(first, @"Upload-Max-Chunk-Size"), @"3");
+
+        [server stop];
+        options[WSKOption_MaxInFlightUploadSize] = @2;
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        NSString *const head = WSKUploadSessionRequest(server.port, @"HEAD", location, @{}, nil);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Upload-Max-Chunk-Size"), @"2");
+        XCTAssertEqualObjects(WSKUploadReplyHeader(head, @"Upload-Offset"), @"3");
+        XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, location, 3, @"de"), 204));
+        XCTAssertTrue(ReplyHasStatus(WSKPatchUpload(server.port, location, 5, @"f"), 204));
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@"share/budget.txt"]], UTF8Data(@"abcdef"));
     } @finally {
         [server stop];
         [fm removeItemAtPath:root error:NULL];

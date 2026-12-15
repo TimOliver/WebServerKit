@@ -110,8 +110,11 @@ extern NSString *const WSKOption_MaxUploadSize;
 /**
  *  Aggregate decoded file bytes staged by concurrent requests on this listener
  *  (NSNumber, integer bytes). Includes multipart files and individual resumable
- *  chunks. Reservations last until request release. Published files and stored
- *  resumable sessions are outside this budget. Zero (default) disables it.
+ *  chunks. A reservation lasts until the file request or individual multipart
+ *  file object is released. Requests that exceed the limit receive 413. If other
+ *  uploads temporarily hold the space they need, they receive 503 with Retry-After.
+ *  Stored resumable sessions and published files have no separate charge.
+ *  Zero (default) disables this budget.
  */
 extern NSString *const WSKOption_MaxInFlightUploadSize;
 
