@@ -43,7 +43,7 @@ function file(name, length, fill = 37) {
 }
 
 class Server {
-  constructor() { this.sessions = new Map(); this.requests = []; this.completed = []; this.created = 0; }
+  constructor() { this.sessions = new Map(); this.cancelled = new Set(); this.requests = []; this.completed = []; this.created = 0; }
   respond(request) {
     this.requests.push(request);
     const id = request.url.split('/').pop();
@@ -52,6 +52,7 @@ class Server {
     let headers = { 'Tus-Resumable': '1.0.0' };
     if (request.method === 'POST') {
       const key = request.headers['Upload-Key'];
+      if (this.cancelled.has(key)) return { status: 410, headers };
       session = this.sessions.get(key);
       if (!session) {
         this.created++;
@@ -61,6 +62,10 @@ class Server {
       status = session.metadata === request.headers['Upload-Metadata'] ? 201 : 409;
       headers.Location = '/uploads/' + key;
       if (session.length === 0 && !session.published) { this.completed.push(Buffer.alloc(0)); session.published = true; }
+    } else if (request.method === 'DELETE' && request.headers['Upload-Cancel'] === '1') {
+      this.cancelled.add(id);
+      this.sessions.delete(id);
+      status = 204;
     } else if (!session) status = 404;
     else if (request.method === 'DELETE') { this.sessions.delete(id); status = 204; }
     else if (request.method === 'HEAD') status = 200;
@@ -137,7 +142,8 @@ function browser(server, storage = new Storage(), intercept) {
     FileReader: Reader, Blob: function() {}, Uint8Array, WSKSHA256: SHA256,
     crypto: crypto.webcrypto, btoa, XMLHttpRequest: XHR, URL,
     location: { href: 'http://192.0.2.1:8080/', origin: 'http://192.0.2.1:8080' },
-    localStorage: storage, setTimeout: schedule, clearTimeout: id => timers.delete(id)
+    localStorage: storage, setTimeout: schedule, clearTimeout: id => timers.delete(id),
+    addEventListener(name, callback) { this['on' + name] = callback; }
   };
   root.Blob.prototype.slice = function() {};
   vm.runInNewContext(clientSource, { window: root, Uint8Array, Number, Date, Math, Object, Array, String, JSON, encodeURIComponent, unescape });
@@ -241,22 +247,36 @@ for (const lostMethod of ['POST', 'PATCH']) {
   assert.ok(server.requests.some(r => r.method === 'HEAD'));
 }
 
-// Cancel after an ambiguous create rediscovers the same key then deletes it. A
-// failed cancellation persists only cleanup work and cannot send file bytes.
+// Cancelling before a creation reaches the server must never send a POST,
+// even for an empty file. A delayed original POST cannot undo cancellation.
+for (const size of [0, 1]) {
+  const server = new Server(), b = browser(server);
+  const job = b.queue.add(file('cancel.bin', size), '/');
+  b.run(() => job.xhr && job.xhr.method === 'POST');
+  const original = { method: 'POST', url: job.xhr.url, headers: job.xhr.headers };
+  job.cancel(); b.run();
+  assert.deepEqual(server.requests.map(r => r.method), ['DELETE']);
+  assert.equal(server.requests[0].url, '/uploads/' + original.headers['Upload-Key']);
+  assert.equal(server.respond(original).status, 410);
+  assert.equal(server.completed.length, 0);
+  assert.equal(server.sessions.size, 0);
+  assert.equal(b.storage.length, 0);
+}
+
+// Cancel after an ambiguous create deletes the key directly. A failed
+// cancellation persists only cleanup work and cannot send file bytes.
 {
   const server = new Server();
-  let drop = true;
   const b = browser(server, undefined, (request, actual) => {
-    const response = actual.respond(request);
-    if (drop && request.method === 'POST') return { status: 0 };
-    return response;
+    if (request.method === 'POST') actual.respond(request);
+    return { status: 0 };
   });
   const job = b.queue.add(file('cancel.bin', CHUNK + 7), '/');
   b.run(() => server.created === 1);
   job.cancel(); b.run();
   assert.equal(b.storage.length, 1);
   assert.equal(server.requests.filter(r => r.method === 'PATCH').length, 0);
-  drop = false;
+  assert.equal(server.requests.filter(r => r.method === 'POST').length, 1);
   const restored = browser(server, b.storage); restored.run();
   assert.equal(restored.storage.length, 0);
   assert.equal(server.sessions.size, 0);
@@ -299,8 +319,7 @@ for (const status of [413, 501]) {
 }
 
 // A later definite refusal must not erase an earlier lost creation response.
-// Cancellation still uses the idempotent POST barrier in that case, even after
-// reload, and never sends any file bytes while cleaning the session up.
+// Cancellation still records the UUID without repeating the refused creation.
 {
   const server = new Server();
   let posts = 0, deletes = 0;
@@ -316,14 +335,55 @@ for (const status of [413, 501]) {
   const job = b.queue.add(file('previously-uncertain.bin', 5), '/'); b.run();
   assert.equal(job.paused, true);
   job.cancel(); b.run();
-  assert.equal(posts, 3);
-  assert.equal(deletes, 0);
-  assert.equal(b.storage.length, 1);
-  const restored = browser(server, b.storage); restored.run();
+  assert.equal(posts, 2);
+  assert.equal(deletes, 1);
+  assert.ok(server.cancelled.has(job.record.key));
+  assert.equal(b.storage.length, 0);
   assert.equal(server.created, 1);
   assert.equal(server.sessions.size, 0);
-  assert.equal(restored.storage.length, 0);
   assert.equal(server.requests.filter(request => request.method === 'PATCH').length, 0);
+}
+
+// A lost first POST may arrive even after a successful retry and cleanup.
+{
+  const server = new Server();
+  let delayed;
+  const b = browser(server, undefined, (request, actual) => {
+    if (!delayed && request.method === 'POST') { delayed = request; return { status: 0 }; }
+    return actual.respond(request);
+  });
+  b.queue.add(file('once.txt', 0), '/'); b.run();
+  assert.equal(server.completed.length, 1);
+  assert.equal(server.respond(delayed).status, 410);
+  assert.equal(server.completed.length, 1);
+}
+
+// Failed receipt cleanup uses a separate bounded budget. Restoring connectivity
+// retries DELETE only, preserving the four-slot limit and admission of new jobs.
+{
+  const server = new Server();
+  let offline = true;
+  const b = browser(server, undefined, (request, actual) => {
+    if (offline && request.method === 'DELETE') return { status: 0 };
+    return actual.respond(request);
+  });
+  for (let i = 0; i < 130; ++i) {
+    b.queue.add(file('receipt-' + i, 1), '/'); b.run();
+    assert.equal(b.queue.pendingCount(), 0);
+    assert.equal(b.done.length, i + 1);
+    assert.equal(b.storage.length, Math.min(i + 1, 128));
+  }
+  assert.ok(b.queue.records().every(record => record.cancelled));
+  offline = false;
+  b.root.ononline();
+  b.root.ononline();
+  b.queue.add(file('new-file', 1), '/'); b.run();
+  assert.equal(b.storage.length, 0);
+  assert.equal(server.created, 131);
+  assert.equal(server.completed.length, 131);
+  assert.equal(server.sessions.size, 2); // Oldest receipts expire on the server.
+  assert.equal(server.requests.filter(r => r.method === 'DELETE').length, 129);
+  assert.ok(b.maximum <= 4);
 }
 
 // If a volume could not report its capability during creation, a definitive

@@ -40,6 +40,16 @@ static BOOL WriteMultipartInSlices(WSKMultiPartFormRequest *request, NSData *bod
     return YES;
 }
 
+// Socket EOF can precede request deallocation by a queue turn. Synchronize
+// with the actual staged byte count rather than a fixed delay.
+static BOOL WaitForUploadBytes(WSKWebServer *server, NSUInteger expected) {
+    NSTimeInterval const deadline = NSProcessInfo.processInfo.systemUptime + 3.0;
+    while (server.uploadBudget.usedBytes != expected && NSProcessInfo.processInfo.systemUptime < deadline) {
+        usleep(1000);
+    }
+    return server.uploadBudget.usedBytes == expected;
+}
+
 @interface WSKRequestBodyTests : XCTestCase
 @end
 
@@ -219,32 +229,291 @@ static BOOL WriteMultipartInSlices(WSKMultiPartFormRequest *request, NSData *bod
     XCTAssertTrue(rejected, @"Data request should reject a body exceeding the in-memory cap");
 }
 
-// The multipart parser can be wedged by a part whose content contains the
-// boundary token not followed by CRLF: it can never advance, so the buffer
-// would grow without bound. It must reject once the buffer exceeds the cap.
-- (void)testMultiPartParserRejectsUnboundedBufferingFromFakeBoundary {
-    WSKMultiPartFormRequest *request = OpenBodyRequest([WSKMultiPartFormRequest class], @{@"Content-Type": @"multipart/form-data; boundary=X"});
-    XCTAssertTrue([request hasBody]);
+// Exercise every two-write split, a single write and a one-byte-at-a-time feed.
+// In particular a closing marker at the end of one write may still turn out to
+// be an ordinary line of file content once more bytes arrive.
+- (void)testMultipartPreservesBoundaryLookalikesInFilesAndFieldsAtEverySplit {
+    for (NSNumber *nested in @[@NO, @YES]) {
+        // At the start of a nested file the parent delimiter would be
+        // preceded by the inner part headers' CRLF and end the outer part.
+        NSString *const token = nested.boolValue ? @"inner" : @"sample";
+        NSString *const value = [NSString stringWithFormat:@"--%@--\r\nfirst line--sample--\r\nlast line\r\ntext--sampletext\r\n--sampleX\r\n--sample--X\r\n--sample-\r\n--sample \tX\r\n--sample-- \tX\r\n--inner--X\r\n", token];
+        NSData *const expected = UTF8Data(value);
+        NSString *const fileHeader = nested.boolValue
+            ? @"Content-Disposition: form-data; name=\"file\"\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n--inner\r\nContent-Disposition: file; filename=\"a.bin\""
+            : @"Content-Disposition: form-data; name=\"file\"; filename=\"a.bin\"";
+        NSString *const end = nested.boolValue ? @"\r\n--inner--\r\n--sample-- \t\r\nepilogue" : @"\r\n--sample--";
+        NSData *const body = UTF8Data([NSString stringWithFormat:@"preamble--sample--\r\n--sample \t\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n%@\r\n--sample\r\n%@\r\n\r\n%@%@", value, fileHeader, value, end]);
 
-    // A file part header, then content that begins with the boundary token "--X"
-    // followed by 'y' (not CRLF) — the parser stalls on this forever.
-    NSMutableData *head = [NSMutableData data];
-    [head appendData:SSEData(@"--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n")];
-    [head appendData:SSEData(@"--Xy")];
-    NSError *error = nil;
-    XCTAssertTrue([request performWriteData:head error:&error]);
-
-    NSData *filler = [NSMutableData dataWithLength:(1024 * 1024)];  // zeros: no boundary token
-    BOOL rejected = NO;
-
-    for (int i = 0; i < 256; i++) {
-        if (![request performWriteData:filler error:&error]) {
-            rejected = YES;
-            break;
+        for (NSUInteger split = 0; split <= body.length; split++) {
+            @autoreleasepool {
+                WSKMultiPartFormRequest *const request = OpenBodyRequest(WSKMultiPartFormRequest.class, @{@"Content-Type": @"multipart/form-data; boundary=sample"});
+                NSError *error = nil;
+                for (NSUInteger offset = 0; offset < body.length;) {
+                    NSUInteger const length = split ? (offset ? body.length - offset : split) : 1;
+                    if (![request performWriteData:[body subdataWithRange:NSMakeRange(offset, length)] error:&error]) {
+                        XCTFail(@"split %lu, nested %@ failed to write: %@", (unsigned long)split, nested, error);
+                        return;
+                    }
+                    offset += length;
+                }
+                if (![request performClose:&error]) {
+                    XCTFail(@"split %lu, nested %@ failed to close: %@", (unsigned long)split, nested, error);
+                    return;
+                }
+                XCTAssertEqual(request.arguments.count, (NSUInteger)1);
+                XCTAssertEqual(request.files.count, (NSUInteger)1);
+                XCTAssertEqualObjects([request firstArgumentForControlName:@"field"].data, expected, @"split %lu, nested %@", (unsigned long)split, nested);
+                WSKMultiPartFile *const file = [request firstFileForControlName:@"file"];
+                XCTAssertEqualObjects([NSData dataWithContentsOfFile:file.temporaryPath], expected, @"split %lu, nested %@", (unsigned long)split, nested);
+            }
         }
     }
+}
 
-    XCTAssertTrue(rejected, @"Multipart parser should reject unbounded buffering from a fake boundary");
+- (void)testMultipartAcceptsTheMaximumBoundaryAndSplitHeaderTerminator {
+    NSString *const boundary = [@"" stringByPaddingToLength:70 withString:@"x" startingAtIndex:0];
+    NSString *const contentType = [@"multipart/form-data; boundary=" stringByAppendingString:boundary];
+    WSKMultiPartFormRequest *const request = OpenBodyRequest(WSKMultiPartFormRequest.class, @{@"Content-Type": contentType});
+    NSString *const header = [@"Content-Disposition: form-data; name=\"field\"\r\nX-Extra: " stringByPaddingToLength:8192 withString:@"a" startingAtIndex:0];
+    NSError *error = nil;
+    XCTAssertTrue([request performWriteData:UTF8Data([NSString stringWithFormat:@"--%@\r\n%@\r\n\r", boundary, header]) error:&error]);
+    XCTAssertTrue([request performWriteData:UTF8Data([NSString stringWithFormat:@"\nv\r\n--%@--", boundary]) error:&error]);
+    XCTAssertTrue([request performClose:&error], @"%@", error);
+    XCTAssertEqualObjects([request firstArgumentForControlName:@"field"].data, UTF8Data(@"v"));
+
+    NSDictionary *const headers = @{@"Content-Type": [contentType stringByAppendingString:@"x"], @"Content-Length": @"1"};
+    WSKMultiPartFormRequest *const invalid = [[WSKMultiPartFormRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/") headers:headers path:@"/" query:@{}];
+    XCTAssertTrue([invalid prepareForWriting]);
+    XCTAssertFalse([invalid performOpen:&error]);
+    XCTAssertEqual(error.code, kWSKRequestBodyError_Malformed);
+}
+
+- (void)testMultipartRequiresACompleteClosingDelimiter {
+    for (NSString *tail in @[@"--X--", @"\n--X--", @"\r\n--X", @"\r\n--X-", @"\r\n--X--\r", @"\r\n--X--junk"]) {
+        WSKMultiPartFormRequest *const request = OpenBodyRequest(WSKMultiPartFormRequest.class, @{@"Content-Type": @"multipart/form-data; boundary=X"});
+        NSString *const body = [@"--X\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue" stringByAppendingString:tail];
+        NSError *error = nil;
+        XCTAssertTrue([request performWriteData:UTF8Data(body) error:&error]);
+        XCTAssertFalse([request performClose:&error], @"%@ is not a complete closing delimiter", tail);
+        XCTAssertEqual(error.code, kWSKRequestBodyError_Malformed);
+        XCTAssertEqual(request.arguments.count, (NSUInteger)0);
+    }
+}
+
+// A false delimiter once prevented all further draining until the working
+// buffer hit its cap. Both the file and the ignored epilogue exceed that cap.
+- (void)testMultipartStreamsPastFalseDelimitersAndDiscardsEpilogue {
+    WSKSetMemoryLimitsForTesting(512 * 1024, 1024 * 1024, 2 * 1024 * 1024);
+    [self addTeardownBlock:^{ WSKSetMemoryLimitsForTesting(0, 0, 0); }];
+    WSKMultiPartFormRequest *const request = OpenBodyRequest(WSKMultiPartFormRequest.class, @{@"Content-Type": @"multipart/form-data; boundary=X"});
+    NSError *error = nil;
+    XCTAssertTrue([request performWriteData:UTF8Data(@"--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n") error:&error]);
+    NSMutableData *const payload = [UTF8Data(@"--Xy\r\n--X--bogus") mutableCopy];
+    [payload increaseLengthBy:1024 * 1024];
+    XCTAssertTrue([request performWriteData:payload error:&error], @"%@", error);
+    XCTAssertTrue([request performWriteData:UTF8Data(@"\r\n--X--\r\n") error:&error]);
+    XCTAssertTrue([request performWriteData:payload error:&error], @"%@", error);
+    XCTAssertTrue([request performClose:&error], @"%@", error);
+    WSKMultiPartFile *const file = [request firstFileForControlName:@"f"];
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:file.temporaryPath], payload);
+    XCTAssertEqual(WSKReservedMemoryLength(), (NSUInteger)0);
+}
+
+- (WSKMultiPartFormRequest *)multipartRequestWithFileLimit:(NSUInteger)limit {
+    NSDictionary *const headers = @{@"Content-Type": @"multipart/form-data; boundary=X", @"Transfer-Encoding": @"chunked"};
+    WSKMultiPartFormRequest *const request = [[WSKMultiPartFormRequest alloc] initWithMethod:@"POST" url:LiteralURL(@"http://localhost/") headers:headers path:@"/" query:@{}];
+    request.maximumUploadSize = limit;
+    XCTAssertTrue([request prepareForWriting]);
+    XCTAssertTrue([request performOpen:NULL]);
+    return request;
+}
+
+- (void)testMultipartFileLimitIsSharedAcrossNestedFilesAndExcludesFields {
+    NSData *const body = UTF8Data(@"--X\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nargument\r\n"
+                                  @"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\nabc\r\n"
+                                  @"--X\r\nContent-Disposition: form-data; name=\"files\"\r\nContent-Type: multipart/mixed; boundary=Y\r\n\r\n"
+                                  @"--Y\r\nContent-Disposition: file; filename=\"b.bin\"\r\n\r\nde\r\n--Y--\r\n--X--");
+    for (NSNumber *limit in @[@0, @5, @4]) {
+        WSKMultiPartFormRequest *const request = [self multipartRequestWithFileLimit:limit.unsignedIntegerValue];
+        NSError *error = nil;
+        BOOL const wrote = [request performWriteData:body error:&error];
+        BOOL const closed = [request performClose:&error];
+        if (limit.unsignedIntegerValue == 4) {
+            XCTAssertFalse(wrote && closed);
+            XCTAssertEqualObjects(error.domain, kWSKErrorDomain);
+            XCTAssertEqual(error.code, kWSKRequestBodyError_TooLarge);
+            XCTAssertEqual(request.files.count, (NSUInteger)1);
+        } else {
+            XCTAssertTrue(wrote && closed, @"%@", error);
+            XCTAssertEqual(request.files.count, (NSUInteger)2);
+            XCTAssertEqualObjects([request firstArgumentForControlName:@"field"].string, @"argument");
+        }
+    }
+}
+
+- (void)testMultipartPartCountIsCheckedBeforeReadingAnotherFile {
+    NSMutableData *const fields = [NSMutableData data];
+    NSData *const field = UTF8Data(@"--X\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nv\r\n");
+    for (NSUInteger index = 0; index < 1024; index++) {
+        [fields appendData:field];
+    }
+
+    for (NSNumber *extra in @[@NO, @YES]) {
+        WSKMultiPartFormRequest *const request = [self multipartRequestWithFileLimit:0];
+        NSError *error = nil;
+        XCTAssertTrue([request performWriteData:fields error:&error]);
+        NSString *const delimiter = extra.boolValue ? @"--X\r\n" : @"--X--\r\n";
+        XCTAssertEqual([request performWriteData:UTF8Data(delimiter) error:&error], !extra.boolValue);
+        XCTAssertEqual(request.arguments.count, (NSUInteger)1024);
+        XCTAssertEqual([request performClose:&error], !extra.boolValue);
+        if (extra.boolValue) {
+            XCTAssertEqual(error.code, kWSKRequestBodyError_TooLarge);
+        }
+    }
+}
+
+- (void)testMultipartFileLimitAppliesBeforeTheClosingDelimiter {
+    WSKMultiPartFormRequest *const request = [self multipartRequestWithFileLimit:32];
+    NSError *error = nil;
+    XCTAssertTrue([request performWriteData:UTF8Data(@"--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n") error:&error]);
+    NSData *const block = [NSMutableData dataWithLength:24];
+    XCTAssertTrue([request performWriteData:block error:&error]);
+    XCTAssertFalse([request performWriteData:block error:&error]);
+    XCTAssertEqual(error.code, kWSKRequestBodyError_TooLarge);
+    XCTAssertFalse([request performClose:&error]);
+    XCTAssertEqual(request.files.count, (NSUInteger)0);
+    XCTAssertEqual(WSKReservedMemoryLength(), (NSUInteger)0);
+}
+
+- (void)testFileRequestLimitsCumulativeWritesBeforeStagingExcessBytes {
+    WSKFileRequest *const request = OpenBodyRequest(WSKFileRequest.class, @{});
+    request.maximumUploadSize = 5;
+    XCTAssertEqual(request.maximumBodyLength, (NSUInteger)5);
+    NSError *error = nil;
+    XCTAssertTrue([request performWriteData:UTF8Data(@"abc") error:&error]);
+    XCTAssertTrue([request performWriteData:UTF8Data(@"de") error:&error]);
+    XCTAssertFalse([request performWriteData:UTF8Data(@"f") error:&error]);
+    XCTAssertEqualObjects(error.domain, kWSKErrorDomain);
+    XCTAssertEqual(error.code, kWSKRequestBodyError_TooLarge);
+    XCTAssertTrue([request performClose:&error]);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:request.temporaryPath], UTF8Data(@"abcde"));
+}
+
+- (void)testUploadLimitRejectsKnownSizesBeforeContinueAndCountsDecodedFileBytes {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    [server addHandlerForMethod:@"POST" path:@"/file" requestClass:WSKFileRequest.class processBlock:^WSKResponse *(WSKFileRequest *request) {
+        NSString *const text = [NSString stringWithContentsOfFile:request.temporaryPath encoding:NSUTF8StringEncoding error:NULL];
+        return text ? [WSKDataResponse responseWithText:text] : [WSKResponse responseWithStatusCode:500];
+    }];
+    [server addHandlerForMethod:@"POST" path:@"/form" requestClass:WSKMultiPartFormRequest.class processBlock:^WSKResponse *(WSKMultiPartFormRequest *request) {
+        if (request.files.count != 1) {
+            return [WSKResponse responseWithStatusCode:500];
+        }
+        NSString *const text = [NSString stringWithContentsOfFile:request.files[0].temporaryPath encoding:NSUTF8StringEncoding error:NULL];
+        return text ? [WSKDataResponse responseWithText:text] : [WSKResponse responseWithStatusCode:500];
+    }];
+    [server addHandlerForMethod:@"POST" path:@"/data" requestClass:WSKDataRequest.class processBlock:^WSKResponse *(WSKDataRequest *request) {
+        return [WSKDataResponse responseWithText:@"OK"];
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_MaxUploadSize: @5};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    [self addTeardownBlock:^{ [server stop]; }];
+
+    // Send just the headers. The first response must be final.
+    NSString *const file = @"POST /file HTTP/1.1\r\nHost: localhost\r\n";
+    NSString *const known = [file stringByAppendingString:@"Expect: 100-continue\r\nContent-Length: 6\r\n\r\n"];
+    NSString *const data = [NSString stringWithFormat:@"POST /data HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: %lu\r\n\r\n", (unsigned long)(WSKMaxInMemoryBodyLength() + 1)];
+    for (NSString *head in @[known, data]) {
+        NSString *const reply = SendRawRequestUntilMarker(server.port, head, @"\r\n\r\n", 3.0);
+        XCTAssertTrue(ReplyHasStatus(reply, 413), @"%@ received %@", head, reply);
+    }
+
+    NSString *const allowed = [file stringByAppendingString:@"Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"];
+    NSArray<NSString *> *const replies = SendRawRequestsOnOneConnection(server.port, @[allowed, @"abcde"]);
+    XCTAssertEqual(replies.count, (NSUInteger)2);
+    XCTAssertTrue(ReplyHasStatus(replies.firstObject, 100), @"%@", replies);
+    XCTAssertTrue(ReplyHasStatus(replies.lastObject, 200) && [replies.lastObject hasSuffix:@"abcde"], @"%@", replies);
+
+    // Both chunks individually fit. The decoded sum is what must be limited.
+    NSString *const chunked = [file stringByAppendingString:@"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"];
+    NSString *const tooLarge = SendRawRequest(server.port, [chunked stringByAppendingString:@"3\r\ndef\r\n0\r\n\r\n"]);
+    XCTAssertTrue(ReplyHasStatus(tooLarge, 413), @"%@", tooLarge);
+    NSString *const fits = SendRawRequest(server.port, [chunked stringByAppendingString:@"2\r\nde\r\n0\r\n\r\n"]);
+    XCTAssertTrue(ReplyHasStatus(fits, 200) && [fits hasSuffix:@"abcde"], @"%@", fits);
+
+    // The compressed length and MIME envelope both exceed the file limit
+    // even for the passing case. The last multipart delimiter ends at EOF.
+    for (NSString *value in @[@"abcde", @"abcdef"]) {
+        NSData *const compressed = GZipCompress(UTF8Data(value));
+        NSMutableData *const encoded = [UTF8Data([NSString stringWithFormat:@"%@Content-Encoding: gzip\r\nContent-Length: %lu\r\n\r\n", file, (unsigned long)compressed.length]) mutableCopy];
+        [encoded appendData:compressed];
+        NSString *const body = [NSString stringWithFormat:@"--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n%@\r\n--X--", value];
+        NSString *const form = [NSString stringWithFormat:@"POST /form HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=X\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)body.length, body];
+        NSString *const encodedReply = SendRawDataRequest(server.port, encoded);
+        NSString *const formReply = SendRawRequest(server.port, form);
+        if (!encodedReply || !formReply) {
+            XCTFail(@"Missing reply for gzip (%@) or multipart (%@)", encodedReply, formReply);
+            return;
+        }
+        for (NSString *reply in @[encodedReply, formReply]) {
+            if (value.length == 5) {
+                XCTAssertTrue(ReplyHasStatus(reply, 200) && [reply hasSuffix:value], @"%@", reply);
+            } else {
+                XCTAssertTrue(ReplyHasStatus(reply, 413), @"%@", reply);
+            }
+        }
+    }
+}
+
+- (void)testInFlightLimitIsSharedByPlainAndMultipartFilesAndReleasedAfterRefusal {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    [server addHandlerForMethod:@"POST" path:@"/file" requestClass:WSKFileRequest.class processBlock:^WSKResponse *(WSKRequest *request) {
+        return [WSKDataResponse responseWithText:@"OK"];
+    }];
+    [server addHandlerForMethod:@"POST" path:@"/form" requestClass:WSKMultiPartFormRequest.class processBlock:^WSKResponse *(WSKMultiPartFormRequest *request) {
+        return [WSKResponse responseWithStatusCode:(request.files.count == 2 ? 200 : 500)];
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_MaxInFlightUploadSize: @5};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    [self addTeardownBlock:^{ [server stop]; }];
+
+    // Leave a real chunked request open after three bytes have reached disk.
+    int const fd = ConnectToLocalhostPort(server.port);
+    XCTAssertGreaterThanOrEqual(fd, 0);
+    if (fd < 0) {
+        return;
+    }
+    @try {
+        NSData *const head = UTF8Data(@"POST /file HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n");
+        XCTAssertEqual(send(fd, head.bytes, head.length, 0), (ssize_t)head.length);
+        XCTAssertTrue(WaitForUploadBytes(server, 3));
+
+        NSString *const known = @"POST /file HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n";
+        NSString *const early = SendRawRequestUntilMarker(server.port, known, @"\r\n\r\n", 3.0);
+        XCTAssertTrue(ReplyHasStatus(early, 413), @"%@", early);
+
+        // The first file fills the remaining two bytes. Refusing the next
+        // file must return only this form's reservation, leaving three held.
+        NSString *const body = @"--X\r\nContent-Disposition: form-data; name=\"a\"; filename=\"1\"\r\n\r\nab\r\n"
+                               @"--X\r\nContent-Disposition: form-data; name=\"b\"; filename=\"2\"\r\n\r\nc\r\n--X--";
+        NSString *const form = [NSString stringWithFormat:@"POST /form HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=X\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)body.length, body];
+        NSString *const refused = SendRawRequest(server.port, form);
+        XCTAssertTrue(ReplyHasStatus(refused, 413), @"%@", refused);
+        XCTAssertTrue(WaitForUploadBytes(server, 3));
+
+        XCTAssertEqual(send(fd, "0\r\n\r\n", 5, 0), (ssize_t)5);
+        BOOL eof = NO;
+        NSString *const finished = [[NSString alloc] initWithData:ReadToEOF(fd, &eof) encoding:NSUTF8StringEncoding];
+        XCTAssertTrue(eof && ReplyHasStatus(finished, 200), @"%@", finished);
+        XCTAssertTrue(WaitForUploadBytes(server, 0));
+
+        NSString *const retry = SendRawRequest(server.port, form);
+        XCTAssertTrue(ReplyHasStatus(retry, 200), @"%@", retry);
+        XCTAssertTrue(WaitForUploadBytes(server, 0));
+    } @finally {
+        close(fd);
+    }
 }
 
 // A gzip-encoded body must not be allowed to inflate without bound: a small
@@ -584,7 +853,7 @@ static BOOL WriteMultipartInSlices(WSKMultiPartFormRequest *request, NSData *bod
     NSString *noBoundary = SendRawRequest(server.port, @"POST /form HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data\r\nContent-Length: 4\r\n\r\nxxxx");
     XCTAssertTrue([noBoundary hasPrefix:@"HTTP/1.1 400"], @"a multipart body with no boundary is malformed: %@", [noBoundary substringToIndex:MIN((NSUInteger)40, noBoundary.length)]);
 
-    // The multipart parser fails for seven unrelated reasons through one `return NO`. Coding them
+    // The multipart parser reports several unrelated failures through one `return NO`. Coding them
     // all as "malformed" — which the first version of this change did — turns a full disk and an
     // exhausted budget into 400, the status that says NEVER SEND THIS AGAIN. It is the same
     // mistake as answering 403 for ENOSPC, which this project fixed once already. A size cap must

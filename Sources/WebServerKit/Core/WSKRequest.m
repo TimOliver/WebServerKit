@@ -345,17 +345,10 @@ static BOOL _ParseTransferEncoding(NSString *header, BOOL *outRejected) {
         return NO;
     }
 
-    // Only "chunked" (as the sole and final coding) and "identity" can be honoured. A
-    // content coding such as "gzip" would have to be decoded to recover the payload, and
-    // storing the still-encoded bytes as if they were the body is worse than refusing.
-    if (codings.count == 1) {
-        if ([codings.firstObject isEqualToString:@"chunked"]) {
-            return YES;
-        }
-
-        if ([codings.firstObject isEqualToString:@"identity"]) {
-            return NO;  // Framing comes from Content-Length
-        }
+    // HTTP/1.1 requires the last transfer coding of a request to be chunked.
+    // A Content-Length cannot restore framing for the obsolete identity coding.
+    if (codings.count == 1 && [codings.firstObject isEqualToString:@"chunked"]) {
+        return YES;
     }
 
     *outRejected = YES;
@@ -368,13 +361,12 @@ static BOOL _ParseTransferEncoding(NSString *header, BOOL *outRejected) {
 // is the RFC 9110 §8.4.1 synonym the request-decoding side below already honours.
 // Identity is acceptable unless excluded. For gzip, retain the conservative public API's
 // requirement for affirmative acceptance, including when the header is absent or empty.
-static BOOL _AcceptEncodingAllowsCoding(NSString *header, NSString *coding, BOOL defaultAllowed) {
+static double _CodingQuality(NSString *header, NSString *coding, double defaultQuality, BOOL useWildcard) {
     if (header.length == 0) {
-        return defaultAllowed;
+        return defaultQuality;
     }
 
-    BOOL hasWildcard = NO;
-    BOOL wildcardAllowed = NO;
+    double wildcardQuality = -1.0;
 
     for (NSString *element in [header componentsSeparatedByString:@","]) {
         NSArray<NSString *> *const parts = [element componentsSeparatedByString:@";"];
@@ -386,27 +378,28 @@ static BOOL _AcceptEncodingAllowsCoding(NSString *header, NSString *coding, BOOL
             continue;
         }
 
-        // "q=0" means not acceptable. Any other quality, or none at all, means it is.
-        BOOL refused = NO;
+        double quality = 1.0;
 
         for (NSUInteger i = 1; i < parts.count; i++) {
             NSString *const parameter = [[parts[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] lowercaseString];
 
             if ([parameter hasPrefix:@"q="]) {
-                refused = ([[parameter substringFromIndex:2] doubleValue] <= 0.0);
+                quality = [[parameter substringFromIndex:2] doubleValue];
+                if (!(quality >= 0.0 && quality <= 1.0)) {
+                    quality = 0.0;
+                }
             }
         }
 
         // An explicit coding beats a wildcard, regardless of their order in the field.
         if ([token isEqualToString:@"*"]) {
-            hasWildcard = YES;
-            wildcardAllowed = wildcardAllowed || !refused;
+            wildcardQuality = MAX(wildcardQuality, quality);
         } else {
-            return !refused;
+            return quality;
         }
     }
 
-    return hasWildcard ? wildcardAllowed : defaultAllowed;
+    return useWildcard && wildcardQuality >= 0.0 ? wildcardQuality : defaultQuality;
 }
 
 // Parse a "Content-Encoding" list (RFC 9110 §8.4). Returns NO when the coding cannot be
@@ -451,8 +444,52 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
     return [coding isEqualToString:@"identity"];
 }
 
+// Only hold the lock while updating counters. Never serialize writes to disk.
+@implementation WSKUploadBudget {
+    NSUInteger _limit;
+    NSUInteger _usedBytes;
+}
+
+- (instancetype)initWithLimit:(NSUInteger)limit {
+    if ((self = [super init])) {
+        _limit = limit;
+    }
+    return self;
+}
+
+- (NSUInteger)usedBytes {
+    @synchronized(self) {
+        return _usedBytes;
+    }
+}
+
+- (NSUInteger)remainingBytes {
+    return _limit - self.usedBytes;
+}
+
+- (BOOL)_reserveBytes:(NSUInteger)bytes {
+    @synchronized(self) {
+        if (bytes > _limit - _usedBytes) {
+            return NO;
+        }
+        _usedBytes += bytes;
+        return YES;
+    }
+}
+
+- (void)_releaseBytes:(NSUInteger)bytes {
+    @synchronized(self) {
+        WSK_DCHECK(bytes <= _usedBytes);
+        _usedBytes -= bytes;
+    }
+}
+
+@end
+
 @implementation WSKRequest {
+    NSUInteger _stagedFileBytes;
     BOOL _opened;
+    double _gzipQuality;
     NSMutableArray<WSKBodyDecoder *> *_decoders;
     id<WSKBodyWriter> __unsafe_unretained _writer;
     NSMutableDictionary<NSString *, id> *_attributes;
@@ -519,10 +556,10 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
         }
 
         _ifNoneMatch = _headers[@"If-None-Match"];
-        _ifRange = _headers[@"If-Range"];
+        _ifRange = [_method isEqualToString:@"GET"] ? _headers[@"If-Range"] : nil;
 
         _byteRange = NSMakeRange(NSUIntegerMax, 0);
-        NSString *const rangeHeader = WSKNormalizeHeaderValue(_headers[@"Range"]);
+        NSString *const rangeHeader = [_method isEqualToString:@"GET"] ? WSKNormalizeHeaderValue(_headers[@"Range"]) : nil;
 
         if (rangeHeader) {
             if ([rangeHeader hasPrefix:@"bytes="]) {
@@ -560,7 +597,8 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
             }
         }
 
-        _acceptsGzipContentEncoding = _AcceptEncodingAllowsCoding(_headers[@"Accept-Encoding"], @"gzip", NO);
+        _gzipQuality = _CodingQuality(_headers[@"Accept-Encoding"], @"gzip", 0, YES);
+        _acceptsGzipContentEncoding = _gzipQuality > 0;
 
         _decoders = [[NSMutableArray alloc] init];
         _attributes = [[NSMutableDictionary alloc] init];
@@ -570,7 +608,56 @@ static BOOL _ParseContentEncoding(NSString *header, BOOL *outGZip) {
 }
 
 - (BOOL)acceptsIdentityContentEncoding {
-    return _AcceptEncodingAllowsCoding(_headers[@"Accept-Encoding"], @"identity", YES);
+    return _CodingQuality(_headers[@"Accept-Encoding"], @"identity", 1, YES) > 0;
+}
+
+- (BOOL)prefersGzipContentEncoding {
+    // Only an explicit preference for identity should defeat acceptable gzip.
+    return _acceptsGzipContentEncoding && _gzipQuality >= _CodingQuality(_headers[@"Accept-Encoding"], @"identity", 0, NO);
+}
+
+// Decoded paths may contain line breaks even when the wire request line
+// is well-formed. Only the logging surface should see this substitution.
+- (NSString *)logPath {
+    static NSCharacterSet *unsafe;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableCharacterSet *const controls = [[NSCharacterSet controlCharacterSet] mutableCopy];
+        [controls formUnionWithCharacterSet:[NSCharacterSet newlineCharacterSet]];
+        unsafe = [controls copy];
+    });
+    return [_path rangeOfCharacterFromSet:unsafe].location == NSNotFound ? _path : [[_path componentsSeparatedByCharactersInSet:unsafe] componentsJoinedByString:@"?"];
+}
+
+- (BOOL)reserveUploadBytes:(NSUInteger)bytes {
+    if (!_uploadBudget) {
+        return YES;
+    }
+    if (![_uploadBudget _reserveBytes:bytes]) {
+        return NO;
+    }
+    _stagedFileBytes += bytes;
+    return YES;
+}
+
+- (void)dealloc {
+    [_uploadBudget _releaseBytes:_stagedFileBytes];
+}
+
+- (BOOL)hasEncodedBody {
+    return _decoders.count > 0;
+}
+
+- (NSUInteger)maximumBodyLength {
+    return 0;
+}
+
+- (void)setVirtualHEAD:(BOOL)virtualHEAD {
+    _virtualHEAD = virtualHEAD;
+    if (virtualHEAD) {
+        _byteRange = NSMakeRange(NSUIntegerMax, 0);
+        _ifRange = nil;
+    }
 }
 
 - (BOOL)hasBody {

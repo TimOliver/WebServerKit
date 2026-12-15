@@ -428,6 +428,11 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         }
         XCTAssertEqualObjects([NSData dataWithContentsOfFile:destination], NSData.data);
         store.identityReadError = 0;
+        WSKRequest *const head = [[WSKRequest alloc] initWithMethod:@"HEAD" url:LiteralURL(@"http://localhost/session") headers:@{@"Tus-Resumable": @"1.0.0"} path:[@"/uploads/" stringByAppendingString:key] query:@{}];
+        WSKResponse *const inspected = [store processRequest:head validate:validate publish:publish];
+        XCTAssertEqual(inspected.statusCode, (NSInteger)200);
+        XCTAssertEqualObjects(inspected.additionalHeaders[@"Upload-Offset"], @"0");
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:manifestPath], pending);
         WSKResponse *const recovered = [store processRequest:create validate:validate publish:publish];
         XCTAssertEqual(recovered.statusCode, (NSInteger)201);
         XCTAssertEqualObjects(recovered.additionalHeaders[@"Upload-Offset"], @"0");
@@ -503,7 +508,13 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
             if (patching) {
                 request = [[WSKResumableFileRequest alloc] initWithMethod:@"PATCH" url:LiteralURL(@"http://localhost/session") headers:patchHeaders path:location query:@{}];
             } else if ([method isEqualToString:@"HEAD"]) {
-                request = [[WSKRequest alloc] initWithMethod:@"HEAD" url:LiteralURL(@"http://localhost/session") headers:@{@"Tus-Resumable": @"1.0.0"} path:location query:@{}];
+                WSKRequest *const head = [[WSKRequest alloc] initWithMethod:@"HEAD" url:LiteralURL(@"http://localhost/session") headers:@{@"Tus-Resumable": @"1.0.0"} path:location query:@{}];
+                WSKResponse *const inspected = [recoveredStore processRequest:head validate:validate publish:publish];
+                XCTAssertEqual(inspected.statusCode, (NSInteger)409);
+                XCTAssertNil(inspected.additionalHeaders[@"Upload-Offset"]);
+                XCTAssertEqualObjects([NSData dataWithContentsOfFile:manifestPath], pending);
+                XCTAssertFalse([fm fileExistsAtPath:destination]);
+                XCTAssertEqual(publications, (NSUInteger)1, @"HEAD cannot publish an empty upload. Only retrying a write can finish it.");
             }
             allowPublication = NO;
             WSKResponse *const refused = [recoveredStore processRequest:request validate:validate publish:publish];
@@ -538,7 +549,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
                 }
             }
             WSKResponse *const recovered = [recoveredStore processRequest:request validate:validate publish:publish];
-            NSInteger const expectedSuccess = patching ? 204 : ([method isEqualToString:@"POST"] ? 201 : 200);
+            NSInteger const expectedSuccess = patching ? 204 : 201;
             XCTAssertEqual(recovered.statusCode, expectedSuccess);
             XCTAssertEqualObjects(recovered.additionalHeaders[@"Upload-Offset"], @"0");
             XCTAssertEqualObjects(recovered.additionalHeaders[@"Upload-Length"], @"0");
@@ -587,6 +598,14 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         XCTAssertNotNil(WSKUploadReplyHeader(first, @"Upload-Expires"));
         if (location == nil) return;
 
+        for (NSString *const method in @[@"GET", @"POST", @"PUT"]) {
+            NSString *const unsupportedMethod = WSKUploadSessionRequest(server.port, method, location, @{}, @"");
+            XCTAssertTrue(ReplyHasStatus(unsupportedMethod, 405), @"%@", unsupportedMethod);
+            XCTAssertEqualObjects(WSKUploadReplyHeader(unsupportedMethod, @"Allow"), @"HEAD, PATCH, DELETE, OPTIONS");
+        }
+        NSString *const wrongCollectionMethod = WSKUploadSessionRequest(server.port, @"GET", @"/uploads", @{}, nil);
+        XCTAssertTrue(ReplyHasStatus(wrongCollectionMethod, 405), @"%@", wrongCollectionMethod);
+        XCTAssertEqualObjects(WSKUploadReplyHeader(wrongCollectionMethod, @"Allow"), @"POST, OPTIONS");
         NSString *const repeated = WSKCreateUpload(server.port, key, @"Résumé 日本語.txt", @"abcdef");
         XCTAssertTrue(ReplyHasStatus(repeated, 201), @"%@", repeated);
         XCTAssertEqualObjects(WSKUploadReplyHeader(repeated, @"Location"), location);
@@ -1222,6 +1241,75 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         XCTAssertEqualObjects([NSData dataWithContentsOfFile:publishedPath], UTF8Data(@"abcdef"));
     } @finally {
         [server stop];
+        [fm removeItemAtPath:root error:NULL];
+    }
+}
+
+- (void)testResumableUploadCancellationRejectsLateCreationAcrossRestart {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    NSString *const share = [root stringByAppendingPathComponent:@"share"];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    NSDictionary *const cancellation = @{@"Upload-Cancel": @"1"};
+    WSKResumableHookUploader *server = WSKUploadServerAtRoot(root);
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    @try {
+        NSString *const key = NSUUID.UUID.UUIDString;
+        NSString *const path = [@"/uploads/" stringByAppendingString:key];
+        NSString *const cancelled = WSKUploadSessionRequest(server.port, @"DELETE", path, cancellation, nil);
+        XCTAssertTrue(ReplyHasStatus(cancelled, 204), @"%@", cancelled);
+        [server stop];
+        server = WSKUploadServerAtRoot(root);
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, key, @"late.txt", @""), 410));
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"DELETE", path, cancellation, nil), 204));
+        XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, key, @"late.txt", @"abc"), 410));
+        XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:share error:NULL], @[]);
+
+        NSString *const other = NSUUID.UUID.UUIDString;
+        NSString *const created = WSKCreateUpload(server.port, other, @"published.txt", @"");
+        XCTAssertTrue(ReplyHasStatus(created, 201), @"%@", created);
+        NSString *const location = WSKUploadReplyHeader(created, @"Location");
+        XCTAssertTrue(ReplyHasStatus(WSKUploadSessionRequest(server.port, @"DELETE", location, cancellation, nil), 204));
+        XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, other, @"published.txt", @""), 410));
+        XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:share error:NULL], @[@"published.txt"]);
+    } @finally {
+        [server stop];
+        [fm removeItemAtPath:root error:NULL];
+    }
+}
+
+- (void)testCancellationHistoryIsBoundedAndExpires {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    NSString *const share = [root stringByAppendingPathComponent:@"share"];
+    NSString *const sessions = [root stringByAppendingPathComponent:@"sessions"];
+    XCTAssertTrue([fm createDirectoryAtPath:share withIntermediateDirectories:NO attributes:nil error:NULL]);
+    WSKResumableUploadStore *const store = [[WSKResumableUploadStore alloc] initWithDirectory:sessions uploadDirectory:share expirationInterval:3600];
+    @try {
+        NSDictionary *const headers = @{@"Tus-Resumable": @"1.0.0", @"Upload-Cancel": @"1"};
+        for (NSUInteger index = 0; index < 130; ++index) {
+            NSString *const path = [@"/uploads/" stringByAppendingString:NSUUID.UUID.UUIDString];
+            WSKRequest *const request = [[WSKRequest alloc] initWithMethod:@"DELETE" url:LiteralURL(@"http://localhost/session") headers:headers path:path query:@{}];
+            WSKResponse *const response = [store processRequest:request validate:^WSKResponse *(NSDictionary *metadata) {
+                XCTFail(@"Cancellation cannot validate a new upload");
+                return nil;
+            } publish:^WSKResponse *(NSString *payload, NSDictionary *metadata, WSKResumableUploadJournalBlock journal) {
+                XCTFail(@"Cancellation cannot publish a file");
+                return nil;
+            }];
+            XCTAssertEqual(response.statusCode, (NSInteger)204);
+        }
+        NSUInteger markers = 0;
+        for (NSString *const name in [fm contentsOfDirectoryAtPath:sessions error:NULL]) {
+            if (![name hasPrefix:@".cancelled-"]) continue;
+            ++markers;
+            XCTAssertTrue([fm setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSinceNow:-7200]} ofItemAtPath:[sessions stringByAppendingPathComponent:name] error:NULL]);
+        }
+        XCTAssertEqual(markers, (NSUInteger)128);
+        [store cleanupExpiredUploads];
+        XCTAssertEqualObjects([fm contentsOfDirectoryAtPath:sessions error:NULL], @[@".lock"]);
+    } @finally {
         [fm removeItemAtPath:root error:NULL];
     }
 }
@@ -1947,13 +2035,43 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     [fm removeItemAtPath:dir error:NULL];
 }
 
-// NOTE (2026-08-19): a test was written here asserting that a same-origin Referer whose path
-// begins with a combining mark is allowed, and it PASSED against the unfixed code — the origin
-// parse never had the composed-sequence bug in practice. CFHTTPMessage decodes header values as
-// Latin-1, so the UTF-8 bytes of U+030C arrive as two ordinary characters (U+00CC, U+008C) and
-// no combining mark can reach a header-parsing search at all. The test was deleted rather than
-// kept green: it could not fail for the reason it claimed to test. The NSLiteralSearch in
-// _OriginAuthority stays as a statement of intent, not as a fix for a reachable defect.
+- (void)testUploaderRejectsOriginAndKnownLimitsBeforeContinue {
+    NSFileManager *const fm = NSFileManager.defaultManager;
+    NSString *const root = MakeTempDirectory();
+    WSKResumableHookUploader *const server = WSKUploadServerAtRoot(root);
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_AllowedOrigins: @[@"https://proxy.example"]};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    @try {
+        NSString *const location = [@"/uploads/" stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSString *const patch = [NSString stringWithFormat:@"PATCH %@ HTTP/1.1\r\nHost: localhost\r\nTus-Resumable: 1.0.0\r\nUpload-Offset: 0\r\nContent-Type: application/offset+octet-stream\r\nExpect: 100-continue\r\n", location];
+        NSString *const form = @"POST /UpLoAd HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=test\r\nExpect: 100-continue\r\n";
+        for (NSString *const prefix in @[form, patch]) {
+            for (NSString *const origin in @[@"Origin: https://localhost", @"Origin: null", @"Origin: http://localhost/path", @"Origin: http://localhost:", @"oRiGiN: http://other.example", @"Referer: https://localhost/folder", @"Origin: http://proxy.example", @"Origin: https://proxy.example:8080"]) {
+                NSString *const request = [NSString stringWithFormat:@"%@%@\r\nContent-Length: 50\r\n\r\n", prefix, origin];
+                NSString *const reply = SendRawRequestUntilMarker(server.port, request, @"\r\n\r\n", 3.0);
+                XCTAssertTrue(ReplyHasStatus(reply, 403), @"%@ returned %@", request, reply);
+            }
+        }
+        NSString *const tooLarge = SendRawRequestUntilMarker(server.port, [patch stringByAppendingString:@"Content-Length: 1048577\r\n\r\n"], @"\r\n\r\n", 3.0);
+        XCTAssertTrue(ReplyHasStatus(tooLarge, 413), @"%@", tooLarge);
+        for (NSString *const origin in @[@"Origin: https://Proxy.Example:443", @"Referer: http://localhost:80/folder"]) {
+            NSString *const request = [NSString stringWithFormat:@"OPTIONS /uploads HTTP/1.1\r\nHost: localhost\r\n%@\r\nConnection: close\r\n\r\n", origin];
+            NSString *const reply = SendRawRequest(server.port, request);
+            XCTAssertTrue(ReplyHasStatus(reply, 204), @"%@", reply);
+        }
+        [server stop];
+        XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_MaxUploadSize: @2} error:NULL]));
+        NSString *const creation = @"POST /uploads HTTP/1.1\r\nHost: localhost\r\nTus-Resumable: 1.0.0\r\nUpload-Length: 3\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n";
+        NSString *const oversized = SendRawRequestUntilMarker(server.port, creation, @"\r\n\r\n", 3.0);
+        XCTAssertTrue(ReplyHasStatus(oversized, 413), @"%@", oversized);
+        NSString *const refused = WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"too-large.txt", @"abc");
+        XCTAssertTrue(ReplyHasStatus(refused, 413), @"%@", refused);
+        XCTAssertTrue(ReplyHasStatus(WSKCreateUpload(server.port, NSUUID.UUID.UUIDString, @"allowed.txt", @"ab"), 201));
+    } @finally {
+        [server stop];
+        [fm removeItemAtPath:root error:NULL];
+    }
+}
 
 // "GET /list" with no "path" query parameter must be answered, not crash the process.
 // A nil path survived every guard (WSKNormalizePath(nil) is @"", so the

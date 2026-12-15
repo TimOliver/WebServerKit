@@ -225,6 +225,11 @@ static NSString *_EscapeExtValue(NSString *string) {
     // timestamp granularity decides the threshold — FAT's is two seconds, not one.
     BOOL const lastModifiedIsSealed = WSKLastModifiedDateIsSealed(_file, &info);
 
+    // A range is evaluated only after read preconditions. Retain validators
+    // even if the requested slice is empty and we release the descriptor.
+    self.lastModifiedDate = lastModifiedIsSealed ? lastModified : nil;
+    self.eTag = entityTag;
+
     BOOL hasByteRange = WSKIsValidByteRange(range);
 
     // "Send me this range only if the representation is unchanged" (RFC 9110 §13.1.5).
@@ -325,11 +330,6 @@ static NSString *_EscapeExtValue(NSString *string) {
 
     self.contentType = WSKGetMimeTypeForExtension([_path pathExtension], overrides);
     self.contentLength = _size;
-    self.lastModifiedDate = lastModifiedIsSealed ? lastModified : nil;
-    // Quoted, as RFC 7232 requires of an entity-tag. The comparison in -_CompareResources is
-    // literal and clients echo the value back verbatim, so the quotes travel and still match.
-    self.eTag = entityTag;
-
     return self;
 }
 

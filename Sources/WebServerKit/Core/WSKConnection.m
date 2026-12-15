@@ -76,7 +76,6 @@ static NSData *_CRLFData = nil;
 static NSData *_CRLFCRLFData = nil;
 static NSData *_continueData = nil;
 static NSData *_lastChunkData = nil;
-static NSString *_digestAuthenticationSecret = nil;  // Per-process key for minting/validating Digest nonces
 #ifdef __WEBSERVERKIT_ENABLE_TESTING__
 static _Atomic(int32_t) _connectionCounter = 0;
 #endif
@@ -138,7 +137,107 @@ static void _PerformOnConnectionQueue(dispatch_queue_t queue, dispatch_block_t b
     }
 }
 
+// Each authenticated nonce gets a 64-count window so concurrent connections
+// may finish in either order. The total number of live windows is also bounded.
+@interface WSKDigestWindow : NSObject
+@property (nonatomic) uint64_t seen;
+@property (nonatomic) NSUInteger highest;
+@property (nonatomic) CFAbsoluteTime expiry;
+@end
+
+@implementation WSKDigestWindow
+@end
+
+// A new run is created before either accept source is resumed. Never wait for a
+// connection queue from -stop: a handler on that queue can itself call -stop.
+@interface WSKListenerRun ()
+@property (atomic, readwrite, getter=isRevoked) BOOL revoked;
+@property (nonatomic, readonly) NSString *digestSecret;
+- (BOOL)recordDigestCount:(NSUInteger)count key:(NSString *)key expiry:(CFAbsoluteTime)expiry;
+@end
+
+@implementation WSKListenerRun {
+    NSHashTable<WSKConnection *> *_connections;
+    NSMutableDictionary<NSString *, WSKDigestWindow *> *_digestWindows;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _connections = [NSHashTable weakObjectsHashTable];
+        _digestSecret = [NSUUID UUID].UUIDString;
+        _digestWindows = [[NSMutableDictionary alloc] init];
+    }
+    return self;
+}
+
+- (BOOL)recordDigestCount:(NSUInteger)count key:(NSString *)key expiry:(CFAbsoluteTime)expiry {
+    @synchronized(_digestWindows) {
+        WSKDigestWindow *window = _digestWindows[key];
+        if (!window) {
+            if (_digestWindows.count >= 4096) {
+                CFAbsoluteTime const now = CFAbsoluteTimeGetCurrent();
+                for (NSString *candidate in _digestWindows.allKeys) {
+                    if (_digestWindows[candidate].expiry < now) {
+                        [_digestWindows removeObjectForKey:candidate];
+                    }
+                }
+                if (_digestWindows.count >= 4096) {
+                    return NO;  // Never evict a still-valid nonce to admit another.
+                }
+            }
+            window = [[WSKDigestWindow alloc] init];
+            window.expiry = expiry;
+            _digestWindows[key] = window;
+        }
+        if (count > window.highest) {
+            NSUInteger const shift = count - window.highest;
+            window.seen = shift < 64 ? window.seen << shift : 0;
+            window.highest = count;
+        }
+        NSUInteger const distance = window.highest - count;
+        if (distance >= 64 || (window.seen & (UINT64_C(1) << distance))) {
+            return NO;
+        }
+        window.seen |= UINT64_C(1) << distance;
+        return YES;
+    }
+}
+
+- (void)registerConnection:(WSKConnection *)connection {
+    @synchronized(self) {
+        if (!self.isRevoked) {
+            [_connections addObject:connection];
+            return;
+        }
+    }
+    [connection closeIfWaitingForRequest];
+}
+
+- (void)revoke {
+    @synchronized(self) {
+        self.revoked = YES;
+    }
+    // Once revoked the table cannot grow. Take and release the strong snapshot
+    // off the server state queue: the last release may run a subclass's -close.
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            for (WSKConnection *connection in self->_connections.allObjects) {
+                [connection closeIfWaitingForRequest];
+            }
+        }
+    });
+}
+@end
+
 @implementation WSKConnection {
+    WSKListenerRun *_listenerRun;
+    BOOL _admitted;
+    BOOL _wireHEAD;
+    NSArray<NSString *> *_allowedOrigins;
+    NSUInteger _maximumUploadSize;
+    WSKUploadBudget *_uploadBudget;
+    NSUInteger _remainingResponseBytes;
+    dispatch_source_t _keepAliveTimer;
     CFSocketNativeHandle _socket;
     dispatch_queue_t _connectionQueue;
     BOOL _virtualHEAD;
@@ -190,13 +289,13 @@ static void _PerformOnConnectionQueue(dispatch_queue_t queue, dispatch_block_t b
     // desync is a disagreement about where a body ends, and no body is ever read on a reused
     // connection. Everything else — a body, a refusal, HTTP/1.0, an indeterminate response length
     // — answers and closes exactly as it always has.
-    NSTimeInterval _keepAliveTimeout;         // 0 disables reuse entirely, which is the default
-    BOOL _requestIsBodyless;                  // No Content-Length and no Transfer-Encoding, from the raw header names
-    BOOL _requestTargetIsAbsoluteForm;        // The request-target carried its own authority (RFC 9112 §3.2.2), read off the raw request line
-    BOOL _willKeepAlive;                      // Decided before the headers go out, honoured after the body does
-    BOOL _awaitingNextRequest;                // Between requests: the idle rules differ from the header phase
-    NSUInteger _requestsServed;               // Bounds how long one client can hold a connection slot
-    NSUInteger _readBytesWhenIdleBegan;       // Read count when the last response finished; the next request can only arrive as reads
+    NSTimeInterval _keepAliveTimeout;   // 0 disables reuse entirely, which is the default
+    BOOL _requestIsBodyless;            // No Content-Length and no Transfer-Encoding, from the raw header names
+    BOOL _requestTargetIsAbsoluteForm;  // The request-target carried its own authority (RFC 9112 §3.2.2), read off the raw request line
+    BOOL _willKeepAlive;                // Decided before the headers go out, honoured after the body does
+    BOOL _awaitingNextRequest;          // Between requests: the idle rules differ from the header phase
+    NSUInteger _requestsServed;         // Bounds how long one client can hold a connection slot
+
     NSMutableData *_carryOverData;            // Bytes of the NEXT request that arrived in this request's last read
     BOOL _requestLogged;                      // This request's access line and recording are already flushed
     WSKMemoryReservation *_chunkReservation;  // This connection's chunked framing buffer
@@ -236,12 +335,6 @@ static void _PerformOnConnectionQueue(dispatch_queue_t queue, dispatch_block_t b
 
     if (_lastChunkData == nil) {
         _lastChunkData = [[NSData alloc] initWithBytes:"0\r\n\r\n" length:5];
-    }
-
-    if (_digestAuthenticationSecret == nil) {
-        CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
-        _digestAuthenticationSecret = WSKComputeMD5Digest(@"%@", CFBridgingRelease(CFUUIDCreateString(kCFAllocatorDefault, uuid)));
-        CFRelease(uuid);
     }
 }
 
@@ -420,8 +513,8 @@ static BOOL _IsSyntacticallyValidRegName(NSString *name) {
         authority = targetPort ? [NSString stringWithFormat:@"%@:%@", bracketedHost, targetPort] : bracketedHost;
     }
 
-    // No "Host" at all: HTTP/1.0 and plenty of native clients omit it, and rebinding needs
-    // a browser, which never does. There is nothing here that could have been rebound.
+    _request.effectiveAuthority = authority;
+    // Only HTTP/1.0 can omit Host. The wire parser checks HTTP/1.1 before routing.
     if (authority.length == 0) {
         return nil;
     }
@@ -497,7 +590,7 @@ static BOOL _IsSyntacticallyValidRegName(NSString *name) {
     // anticipated, and a quiet refusal would present as "the server just doesn't work".
     WSK_LOG_ERROR(@"Refusing \"%@ %@\" from %@: host \"%@\" is not one this server answers to (accepted: %@, plus any IP address literal). Set WSKOption_AllowedHostNames if this name is legitimate.",
                   _request.method,
-                  _request.path,
+                  _request.logPath,
                   self.remoteAddressString,
                   hostHeader,
                   accepted);
@@ -512,7 +605,7 @@ static BOOL _IsSyntacticallyValidRegName(NSString *name) {
 - (WSKResponse *)_invalidHostResponseForAuthority:(NSString *)authority {
     WSK_LOG_ERROR(@"Refusing \"%@ %@\" from %@: \"%@\" is not a syntactically valid authority (RFC 9112 §3.2)",
                   _request.method,
-                  _request.path,
+                  _request.logPath,
                   self.remoteAddressString,
                   authority);
     return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Invalid \"Host\" header \"%@\"", authority];
@@ -544,7 +637,7 @@ static BOOL _IsSyntacticallyValidRegName(NSString *name) {
         return nil;
     }
 
-    WSK_LOG_WARNING(@"Refusing PUT on \"%@\" carrying 'Content-Range: %@': a partial PUT would be stored as the whole entity", _request.path, contentRange);
+    WSK_LOG_WARNING(@"Refusing PUT on \"%@\" carrying 'Content-Range: %@': a partial PUT would be stored as the whole entity", _request.logPath, contentRange);
     return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest
                                              message:@"A 'Content-Range' header is not allowed on a PUT (RFC 9110 §9.3.4)"];
 }
@@ -576,7 +669,8 @@ static BOOL _IsSyntacticallyValidRegName(NSString *name) {
         return contentRangeResponse;
     }
 
-    return [self preflightRequest:_request];
+    WSKResponse *const rejection = [self preflightRequest:_request];
+    return rejection ? rejection : [_server preflightRequest:_request];
 }
 
 // A request is eligible for connection reuse only if it carries NO body framing at all. Read from
@@ -646,7 +740,7 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
 // Every condition that must hold for this connection to carry another request. Evaluated once, with
 // the response in hand, immediately before the header block that announces the decision goes out.
 - (BOOL)_shouldKeepConnectionAlive {
-    if (_keepAliveTimeout <= 0.0) {
+    if (_listenerRun.isRevoked || _keepAliveTimeout <= 0.0) {
         return NO;  // Disabled, which is the default: one request per connection, as before.
     }
 
@@ -695,7 +789,7 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
     // A bound on how long one client can hold a slot. With kWSKMaxConnections at 128 and a browser
     // opening six per origin, unbounded reuse would let a handful of tabs occupy the server
     // indefinitely — the cap that binds in practice is the connection pool, not this.
-    if (_requestsServed >= kMaxRequestsPerConnection) {
+    if (_requestsServed + 1 >= kMaxRequestsPerConnection) {
         return NO;
     }
 
@@ -720,6 +814,8 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
     _response = nil;
     _handler = nil;
     _statusCode = 0;
+    _admitted = NO;
+    _wireHEAD = NO;
     _virtualHEAD = NO;
     _requestReceived = NO;
     _responseStallTicks = 0;
@@ -748,7 +844,7 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
 // The end of a response. Either the connection carries another request or it is simply released,
 // which is what closes it — the same unwind as before this existed.
 - (void)_finishConnectionOrReadNextRequest {
-    if (!_willKeepAlive) {
+    if (!_willKeepAlive || _listenerRun.isRevoked) {
         [self _beginLingeringCloseIfNeeded];
         return;
     }
@@ -761,13 +857,30 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
     [self _flushRequestRecordAndLog];
     _requestsServed += 1;
     [self _resetForNextRequest];
-    // Snapshot the READ count, not read+written. The response that just went out moved bytes, so
-    // comparing the combined total would make the very first idle tick conclude the next request
-    // had started arriving — dropping straight back into the header-phase deadline and closing the
-    // connection after two ticks regardless of the configured keep-alive.
-    _readBytesWhenIdleBegan = _totalBytesRead;
     _awaitingNextRequest = YES;
+    if (!_carryOverData.length) {
+        _keepAliveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _connectionQueue);
+        double const nanoseconds = ceil(_keepAliveTimeout * NSEC_PER_SEC);
+        int64_t const delay = (int64_t)nanoseconds;
+        dispatch_source_set_timer(_keepAliveTimer, dispatch_time(DISPATCH_TIME_NOW, delay), DISPATCH_TIME_FOREVER, 0);
+        __weak WSKConnection *weakSelf = self;
+        dispatch_source_set_event_handler(_keepAliveTimer, ^{
+            WSKConnection *const connection = weakSelf;
+            if (connection && connection->_awaitingNextRequest) {
+                shutdown(connection->_socket, SHUT_RDWR);
+            }
+        });
+        dispatch_resume(_keepAliveTimer);
+    }
     [self _readRequestHeaders];
+}
+
+- (void)closeIfWaitingForRequest {
+    dispatch_async(_connectionQueue, ^{
+        if (!self->_admitted) {
+            shutdown(self->_socket, SHUT_RDWR);
+        }
+    });
 }
 
 // The terminal step for a connection that will not be reused. Called once the response's write
@@ -967,7 +1080,8 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
 }
 
 - (BOOL)_shouldChunkResponse {
-    return _response.usesChunkedTransferEncoding && !_clientIsHTTP10;
+    return _response.usesChunkedTransferEncoding && !_clientIsHTTP10 &&
+           !_StatusDelimitsItself(_response.statusCode) && _response.statusCode != kWSKHTTPStatusCode_ResetContent;
 }
 
 - (WSKResponse *)_responseBySelectingContentEncoding:(WSKResponse *)response forRequest:(WSKRequest *)request {
@@ -1011,7 +1125,7 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
 
     // Range offsets describe identity bytes. A client forbidding identity cannot receive that
     // partial representation; report negotiation failure instead of compressing those offsets.
-    BOOL const useGZip = request.acceptsGzipContentEncoding && !response.isPartialContent;
+    BOOL const useGZip = request.prefersGzipContentEncoding && !response.isPartialContent;
     response.gzipContentEncodingEnabled = useGZip;
 
     if (!useGZip) {
@@ -1049,9 +1163,10 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
     }
 
     if (response) {
-        if ([response hasBody]) {
+        if ([response hasBody] && !_StatusDelimitsItself(response.statusCode) && response.statusCode != kWSKHTTPStatusCode_ResetContent) {
             [response prepareForReading];
-            hasBody = !_virtualHEAD;
+            hasBody = !_wireHEAD;
+            _remainingResponseBytes = response.contentLength;
         }
 
         NSError *error = nil;
@@ -1083,7 +1198,9 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
         if (((_response.statusCode >= 200) && (_response.statusCode < 300)) ||
             (_response.statusCode == kWSKHTTPStatusCode_NotModified)) {
             if (_response.cacheControlMaxAge > 0) {
-                CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Cache-Control"), (__bridge CFStringRef)[NSString stringWithFormat:@"max-age=%i, public", (int)_response.cacheControlMaxAge]);
+                BOOL const privateCache = _authenticationBasicAccounts || _authenticationDigestAccounts || _request.headers[@"Authorization"];
+                NSString *const policy = [NSString stringWithFormat:@"max-age=%lu, %@", (unsigned long)_response.cacheControlMaxAge, privateCache ? @"private" : @"public"];
+                CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Cache-Control"), (__bridge CFStringRef)policy);
             } else {
                 CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Cache-Control"), CFSTR("no-cache"));
             }
@@ -1093,7 +1210,10 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
             CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Content-Type"), (__bridge CFStringRef)WSKNormalizeHeaderValue(_response.contentType));
         }
 
-        if (_response.contentLength != NSUIntegerMax) {
+        if (_response.statusCode == kWSKHTTPStatusCode_ResetContent ||
+            (!hasBody && !_wireHEAD && !_StatusDelimitsItself(_response.statusCode) && _response.contentLength != NSUIntegerMax)) {
+            CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Content-Length"), CFSTR("0"));
+        } else if (!_StatusDelimitsItself(_response.statusCode) && (_response.contentLength != NSUIntegerMax)) {
             CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Content-Length"), (__bridge CFStringRef)[NSString stringWithFormat:@"%lu", (unsigned long)_response.contentLength]);
         } else if (![_response hasBody] && _StatusIsSuccessful(_response.statusCode) && !_StatusDelimitsItself(_response.statusCode)) {
             // A response that will send no body and whose STATUS does not settle its length has to
@@ -1120,7 +1240,12 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
             CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Transfer-Encoding"), CFSTR("chunked"));
         }
 
-        [_response.additionalHeaders enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+        [_response.additionalHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *obj, BOOL *stop) {
+            NSString *const field = key.lowercaseString;
+            if ([field isEqualToString:@"content-length"] || [field isEqualToString:@"transfer-encoding"] ||
+                [field isEqualToString:@"connection"] || [field isEqualToString:@"keep-alive"]) {
+                return;  // Only the serializer knows the final wire framing.
+            }
             CFHTTPMessageSetHeaderFieldValue(self->_responseMessage, (__bridge CFStringRef)key, (__bridge CFStringRef)obj);
         }];
 
@@ -1131,8 +1256,9 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
         _willKeepAlive = [self _shouldKeepConnectionAlive];
 
         if (_willKeepAlive) {
+            double const seconds = ceil(_keepAliveTimeout);
             CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Connection"), CFSTR("keep-alive"));
-            CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Keep-Alive"), (__bridge CFStringRef)[NSString stringWithFormat:@"timeout=%i, max=%i", (int)_keepAliveTimeout, (int)(kMaxRequestsPerConnection - _requestsServed)]);
+            CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Keep-Alive"), (__bridge CFStringRef)[NSString stringWithFormat:@"timeout=%i, max=%i", (int)seconds, (int)(kMaxRequestsPerConnection - _requestsServed - 1)]);
         }
 
         [self writeHeadersWithCompletionBlock:^(BOOL success) {
@@ -1300,34 +1426,12 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
     uint64_t const transmittedBytes = _SocketTransmittedByteCount(_socket);
     BOOL const waitingOnSocket = (_pendingIOCount > 0);
 
-    // A reused connection with no request in flight is idle BY DESIGN — that is what it is for —
-    // so the slowloris deadline below must not apply to it. It gets its own, longer allowance
-    // instead: the configured keep-alive timeout, after which the slot is reclaimed. The moment
-    // the first byte of the next request lands this reverts to the ordinary header-phase rules,
-    // so a client cannot buy slowloris immunity by keeping a connection alive first.
     if (_awaitingNextRequest) {
-        if (_totalBytesRead > _readBytesWhenIdleBegan) {
-            // The next request has started arriving. Hand the ordinary header-phase deadline a
-            // FRESH budget: _headerPhaseTicks counts idle waiting above and header dribbling
-            // below, so carrying it across would charge this request for time the connection was
-            // legitimately idle and cut short a slow but genuine one.
-            _awaitingNextRequest = NO;
-            _headerPhaseTicks = 0;
-        } else {
-            _headerPhaseTicks += 1;
-
-            if ((_idleTimeout > 0.0) && ((NSTimeInterval)_headerPhaseTicks * _idleTimeout > _keepAliveTimeout)) {
-                WSK_LOG_DEBUG(@"Closing idle keep-alive connection on socket %i", _socket);
-                dispatch_source_cancel(_idleTimer);
-                shutdown(_socket, SHUT_RDWR);
-                return;
-            }
-
-            _idleCheckWasBusy = waitingOnSocket;
-            _idleCheckedBytes = transferredBytes;
-            _idleCheckedTransmittedBytes = transmittedBytes;
-            return;
-        }
+        // The separate one-shot timer owns the entire between-requests phase.
+        _idleCheckWasBusy = waitingOnSocket;
+        _idleCheckedBytes = transferredBytes;
+        _idleCheckedTransmittedBytes = transmittedBytes;
+        return;
     }
 
     // While a HANDLER is outstanding no read is posted — "handler time never counts" for the idle
@@ -1449,18 +1553,19 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
     if (_carryOverData.length > 0) {
         [headersData appendData:_carryOverData];
         _carryOverData = nil;
-        // The next request is already in hand, so this connection is NOT idle and the keep-alive
-        // reaper below must not judge it. Nothing else can clear the flag on this path: the idle
-        // check clears it by noticing _totalBytesRead RISE, and a request served entirely from
-        // carried-over bytes issues no read at all, because those bytes were counted against the
-        // request before it. Left set, the reaper ran against a response that was still streaming
-        // and cut the body off mid-transfer — under a Content-Length it then never reached.
+        // Carried bytes start the header phase without a new socket read.
         _awaitingNextRequest = NO;
         _headerPhaseTicks = 0;  // A fresh header-phase budget, exactly as the idle check hands out
     }
     [self readHeaders:headersData
         withCompletionBlock:^(NSData *extraData) {
+            // The revocation check is the admission point, also for pipelined
+            // bytes. Nothing accepted on a previous run can begin after stop.
+            if (self->_listenerRun.isRevoked) {
+                return;
+            }
             if (extraData) {
+                self->_admitted = YES;
                 // A header block arrived, so there is a new request to account for. Cleared HERE
                 // rather than in -_resetForNextRequest because the reset runs whether or not
                 // another request ever comes: a persistent connection whose client simply goes
@@ -1474,7 +1579,8 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
 
                 NSString *requestMethod = CFBridgingRelease(CFHTTPMessageCopyRequestMethod(self->_requestMessage));  // Method verbs are case-sensitive and uppercase
 
-                if (self->_shouldAutomaticallyMapHEADToGET && [requestMethod isEqualToString:@"HEAD"]) {
+                self->_wireHEAD = [requestMethod isEqualToString:@"HEAD"];
+                if (self->_shouldAutomaticallyMapHEADToGET && self->_wireHEAD) {
                     requestMethod = @"GET";
                     self->_virtualHEAD = YES;
                 }
@@ -1514,6 +1620,9 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
                         // which leaves the handler unable to see that nothing will ever read
                         // the body it is about to produce. Tell it.
                         self->_request.virtualHEAD = self->_virtualHEAD;
+                        self->_request.allowedOrigins = self->_allowedOrigins;
+                        self->_request.maximumUploadSize = self->_maximumUploadSize;
+                        self->_request.uploadBudget = self->_uploadBudget;
 
                         if ([self->_request hasBody]) {
                             // Decide the header-only refusals before a single body byte is
@@ -1541,6 +1650,19 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
                                 return;
                             }
 
+                            // Reject known oversize bodies before 100 Continue. Streamed
+                            // writers still charge decoded bytes as they arrive, including
+                            // when other requests consume the remaining staging capacity.
+                            NSUInteger const limit = self->_request.maximumBodyLength;
+                            NSUInteger const length = self->_request.contentLength;
+                            BOOL const exceedsBudget = self->_uploadBudget && [self->_request isKindOfClass:[WSKFileRequest class]] &&
+                                                       length > self->_uploadBudget.remainingBytes;
+                            if (length != NSUIntegerMax && !self->_request.hasEncodedBody && ((limit && length > limit) || exceedsBudget)) {
+                                self->_requestReceived = YES;
+                                [self _finishProcessingRequest:[WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_RequestEntityTooLarge]];
+                                return;
+                            }
+
                             // Everything past the header block, trimmed to the body this request
                             // declared. More than that is not an error: a client may write its
                             // body and whatever follows it in one segment, and TCP is free to
@@ -1562,7 +1684,7 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
                             NSString *const expectHeader = requestHeaders[@"Expect"];
 
                             if (expectHeader && !self->_clientIsHTTP10) {
-                                if ([expectHeader caseInsensitiveCompare:@"100-continue"] == NSOrderedSame) {  // TODO: Actually validate request before continuing
+                                if ([expectHeader caseInsensitiveCompare:@"100-continue"] == NSOrderedSame) {
                                     [self writeData:_continueData
                                         withCompletionBlock:^(BOOL success) {
                                             if (success) {
@@ -1660,7 +1782,7 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
                     WSK_LOG_ERROR(@"Failed decoding request target on socket %i", self->_socket);
                     [self abortRequest:nil withStatusCode:kWSKHTTPStatusCode_BadRequest];
                 }
-            } else if (self->_awaitingNextRequest && (self->_totalBytesRead == self->_readBytesWhenIdleBegan)) {
+            } else if (self->_awaitingNextRequest) {
                 // A persistent connection whose client went away without beginning another
                 // request. That is how one is SUPPOSED to end — there is no request to refuse,
                 // and nobody left to read an answer — so it unwinds silently, with no ERROR
@@ -1679,6 +1801,10 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
 - (instancetype)initWithServer:(WSKWebServer *)server localAddress:(NSData *)localAddress remoteAddress:(NSData *)remoteAddress socket:(CFSocketNativeHandle)socket {
     if ((self = [super init])) {
         _server = server;
+        _listenerRun = server.listenerRun;
+        _allowedOrigins = server.allowedOrigins;
+        _maximumUploadSize = server.maximumUploadSize;
+        _uploadBudget = server.uploadBudget;
         // Snapshot the server's config now (see the ivar declarations): the accept
         // handler runs only while the listening socket is live, i.e. after -_start has
         // populated this config and before -_stop tears it down, so this read is safe.
@@ -1735,7 +1861,7 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
         }
 
         _opened = YES;
-
+        [_listenerRun registerConnection:self];
         [self _readRequestHeaders];
     }
 
@@ -1751,6 +1877,10 @@ static uint64_t _SocketTransmittedByteCount(int socket) {
 }
 
 - (void)dealloc {
+    if (_keepAliveTimer) {
+        dispatch_source_cancel(_keepAliveTimer);
+    }
+
     if (_idleTimer) {
         dispatch_source_cancel(_idleTimer);
     }
@@ -1961,6 +2091,7 @@ static NSInteger _ValidateRequestHeaderBlock(void *rawBytes, NSUInteger length, 
     }
 
     BOOL expectingRequestLine = YES;
+    BOOL requiresHost = NO;
     NSUInteger hostLineCount = 0;
     NSUInteger lineStart = 0;
 
@@ -1991,6 +2122,7 @@ static NSInteger _ValidateRequestHeaderBlock(void *rawBytes, NSUInteger length, 
                 return requestLineStatus;
             }
 
+            requiresHost = line[lineLength - 1] == '1';
             expectingRequestLine = NO;
         } else {
             if ((line[0] == ' ') || (line[0] == '\t')) {
@@ -2026,7 +2158,11 @@ static NSInteger _ValidateRequestHeaderBlock(void *rawBytes, NSUInteger length, 
                 ((line[2] == 'S') || (line[2] == 's')) && ((line[3] == 'T') || (line[3] == 't'))) {
                 hostLineCount += 1;
 
-                if (hostLineCount > 1) {
+                NSUInteger value = colon + 1;
+                while (value < lineLength && (line[value] == ' ' || line[value] == '\t')) {
+                    ++value;
+                }
+                if (hostLineCount > 1 || value == lineLength) {
                     return kWSKHTTPStatusCode_BadRequest;
                 }
             }
@@ -2036,7 +2172,7 @@ static NSInteger _ValidateRequestHeaderBlock(void *rawBytes, NSUInteger length, 
         i += 1;  // Skip the LF we just consumed
     }
 
-    return expectingRequestLine ? kWSKHTTPStatusCode_BadRequest : 0;
+    return (expectingRequestLine || (requiresHost && hostLineCount != 1)) ? kWSKHTTPStatusCode_BadRequest : 0;
 }
 
 typedef NS_ENUM(NSInteger, WSKHeaderBlockState) {
@@ -2277,7 +2413,15 @@ static inline NSUInteger _ScanHexNumber(const void *bytes, NSUInteger size) {
         }
 
         NSRange const extensionRange = [chunkData rangeOfData:[NSData dataWithBytes:";" length:1] options:0 range:NSMakeRange(offset, range.location - offset)];  // Ignore chunk extensions
-        NSUInteger length = _ScanHexNumber((const char *)chunkData.bytes + offset, (extensionRange.location != NSNotFound ? extensionRange.location : range.location) - offset);
+        char const *const bytes = chunkData.bytes;
+        NSUInteger end = range.location;
+        if (extensionRange.location != NSNotFound) {
+            end = extensionRange.location;
+            while (end > offset && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t')) {
+                --end;  // BWS is permitted immediately before the extension separator.
+            }
+        }
+        NSUInteger length = _ScanHexNumber(bytes + offset, end - offset);
 
         if (length != NSNotFound) {
             if (length) {
@@ -2466,6 +2610,14 @@ static inline NSUInteger _ScanHexNumber(const void *bytes, NSUInteger size) {
 
 - (void)_writeBodyData:(NSData *)data error:(NSError *)error completionBlock:(WriteBodyCompletionBlock)block {
     if (data) {
+        if (_remainingResponseBytes != NSUIntegerMax) {
+            if (data.length > _remainingResponseBytes || (!data.length && _remainingResponseBytes)) {
+                WSK_LOG_ERROR(@"Reader did not honor Content-Length on socket %i", _socket);
+                block(NO);  // Headers already went out. Do not send surplus bytes or reuse the socket.
+                return;
+            }
+            _remainingResponseBytes -= data.length;
+        }
         if (data.length) {
             if ([self _shouldChunkResponse]) {
                 const char *hexString = [[NSString stringWithFormat:@"%lx", (unsigned long)data.length] UTF8String];
@@ -2541,6 +2693,14 @@ static inline NSUInteger _ScanHexNumber(const void *bytes, NSUInteger size) {
 - (void)didReadBytes:(const void *)bytes length:(NSUInteger)length {
     WSK_LOG_DEBUG(@"Connection received %lu bytes on socket %i", (unsigned long)length, _socket);
     _totalBytesRead += length;
+    if (length && _awaitingNextRequest) {
+        _awaitingNextRequest = NO;
+        _headerPhaseTicks = 0;
+        if (_keepAliveTimer) {
+            dispatch_source_cancel(_keepAliveTimer);
+            _keepAliveTimer = nil;
+        }
+    }
 
 #ifdef __WEBSERVERKIT_ENABLE_TESTING__
 
@@ -2601,25 +2761,21 @@ static BOOL _ConstantTimeEqualStrings(NSString *a, NSString *b) {
     return (diff == 0);
 }
 
-// Digest nonces are issued time-stamped and integrity-protected with a per-process
-// secret, so the server can validate and expire them statelessly. A static,
-// never-expiring nonce (the previous behaviour) lets an on-network eavesdropper replay
-// a captured Authorization header for the entire process lifetime; expiry bounds that
-// to a short window. Format: "<hexSeconds>.<MD5(hexSeconds ":" secret)>". The alphabet
-// (hex + ".") is safe inside the quoted nonce of WWW-Authenticate / Authorization.
+// Timestamp and sign a distinct challenge for each client with the current
+// listener's secret. Only authenticated requests allocate replay records.
 #define kDigestNonceLifetime 300.0  // seconds a nonce stays valid after issue
 
 static NSString *_GenerateDigestNonce(NSString *secret) {
     CFAbsoluteTime const now = CFAbsoluteTimeGetCurrent();
     unsigned long long seconds = (unsigned long long)now;
-    NSString *const stamp = [NSString stringWithFormat:@"%llX", seconds];
+    NSString *const stamp = [NSString stringWithFormat:@"%llX-%@", seconds, [NSUUID UUID].UUIDString];
     return [NSString stringWithFormat:@"%@.%@", stamp, WSKComputeMD5Digest(@"%@:%@", stamp, secret)];
 }
 
-// Returns YES if `nonce` is one this process issued (its MAC verifies). On success,
+// Returns YES if `nonce` is one this listener issued (its MAC verifies). On success,
 // *expired reports whether it has aged past its lifetime — a genuine but stale nonce,
 // answered with stale=TRUE so a compliant client retries transparently.
-static BOOL _ValidateDigestNonce(NSString *nonce, NSString *secret, BOOL *expired) {
+static BOOL _ValidateDigestNonce(NSString *nonce, NSString *secret, BOOL *expired, CFAbsoluteTime *expiry) {
     *expired = NO;
     if (nonce.length == 0) {
         return NO;
@@ -2642,6 +2798,7 @@ static BOOL _ValidateDigestNonce(NSString *nonce, NSString *secret, BOOL *expire
         return NO;
     }
 
+    *expiry = (CFAbsoluteTime)seconds + kDigestNonceLifetime;
     CFAbsoluteTime const elapsed = CFAbsoluteTimeGetCurrent() - (CFAbsoluteTime)seconds;
     if ((elapsed < 0.0) || (elapsed > kDigestNonceLifetime)) {
         *expired = YES;
@@ -2729,7 +2886,7 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
 
 // https://tools.ietf.org/html/rfc2617
 - (WSKResponse *)preflightRequest:(WSKRequest *)request {
-    WSK_LOG_DEBUG(@"Connection on socket %i preflighting request \"%@ %@\" with %lu bytes body", _socket, _virtualHEAD ? @"HEAD" : _request.method, _request.path, (unsigned long)_totalBytesRead);
+    WSK_LOG_DEBUG(@"Connection on socket %i preflighting request \"%@ %@\" with %lu bytes body", _socket, _virtualHEAD ? @"HEAD" : _request.method, _request.logPath, (unsigned long)_totalBytesRead);
     WSKResponse *response = nil;
 
     // A CORS preflight (an OPTIONS request carrying "Access-Control-Request-Method")
@@ -2752,7 +2909,7 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
         __block BOOL authenticated = NO;
         NSString *const authorizationHeader = request.headers[@"Authorization"];
 
-        if ([authorizationHeader hasPrefix:@"Basic "]) {
+        if (authorizationHeader && [authorizationHeader rangeOfString:@"Basic " options:(NSCaseInsensitiveSearch | NSAnchoredSearch)].location == 0) {
             NSString *const basicAccount = [authorizationHeader substringFromIndex:6];
             [_authenticationBasicAccounts enumerateKeysAndObjectsUsingBlock:^(NSString *username, NSString *digest, BOOL *stop) {
                 if (_ConstantTimeEqualStrings(basicAccount, digest)) {  // Do not *stop early: keep the match position from leaking via timing.
@@ -2770,14 +2927,15 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
         BOOL isStaled = NO;
         NSString *const authorizationHeader = request.headers[@"Authorization"];
 
-        if ([authorizationHeader hasPrefix:@"Digest "]) {
+        if (authorizationHeader && [authorizationHeader rangeOfString:@"Digest " options:(NSCaseInsensitiveSearch | NSAnchoredSearch)].location == 0) {
             NSString *const realm = WSKExtractHeaderValueParameter(authorizationHeader, @"realm");
 
             if (realm && [_authenticationRealm isEqualToString:realm]) {
                 NSString *const nonce = WSKExtractHeaderValueParameter(authorizationHeader, @"nonce");
                 BOOL nonceExpired = NO;
 
-                if (_ValidateDigestNonce(nonce, _digestAuthenticationSecret, &nonceExpired)) {
+                CFAbsoluteTime expiry = 0;
+                if (_ValidateDigestNonce(nonce, _listenerRun.digestSecret, &nonceExpired, &expiry)) {
                     if (nonceExpired) {
                         isStaled = YES;  // Genuine nonce, just aged out: stale=TRUE lets the client retry silently.
                     } else {
@@ -2819,6 +2977,7 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
                             // gets the RFC 2069 form it used, and both stay supported.
                             NSString *const qop = _DigestToken(authorizationHeader, @"qop");
                             NSString *expectedResponse = nil;
+                            NSUInteger count = 1;
 
                             if (qop.length) {
                                 NSString *const nonceCount = _DigestToken(authorizationHeader, @"nc");
@@ -2829,7 +2988,8 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
                                 // not, so accepting it would be checking against a digest neither
                                 // side computed. nc and cnonce are required with qop (§3.4) and are
                                 // hashed verbatim, so a missing one cannot be defaulted.
-                                if (([qop caseInsensitiveCompare:@"auth"] == NSOrderedSame) && nonceCount.length && clientNonce.length) {
+                                count = nonceCount.length == 8 && [nonceCount lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 8 ? _ScanHexNumber(nonceCount.UTF8String, 8) : NSNotFound;
+                                if (([qop caseInsensitiveCompare:@"auth"] == NSOrderedSame) && count != NSNotFound && count && clientNonce.length) {
                                     expectedResponse = WSKComputeMD5Digest(@"%@:%@:%@:%@:%@:%@", ha1, nonce, nonceCount, clientNonce, qop, ha2);
                                 }
                             } else {
@@ -2837,7 +2997,11 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
                             }
 
                             if ((expectedResponse != nil) && _ConstantTimeEqualStrings(actualResponse, expectedResponse)) {
-                                authenticated = YES;
+                                // RFC 2069 has no count. Treat each legacy response as single-use
+                                // and re-challenge it with a fresh nonce on repetition.
+                                NSString *const key = qop.length ? [NSString stringWithFormat:@"%@:%@", nonce, ha1] : expectedResponse;
+                                authenticated = [_listenerRun recordDigestCount:count key:key expiry:expiry];
+                                isStaled = !authenticated;
                             }
                         }
                     }
@@ -2856,11 +3020,7 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
             // instead of falling back, so none of them could authenticate at all. curl and macOS's
             // own WebDAVFS accept either form, which is why every in-house probe passed.
             //
-            // No "opaque": the server keeps no per-nonce state to correlate it with, so emitting
-            // one would be a value echoed back and never checked. The nonce already carries the
-            // integrity protection (see _GenerateDigestNonce). "stale" stays spelled TRUE — §3.3
-            // compares it case-insensitively, and clients in the field have only ever seen it so.
-            [response setValue:[NSString stringWithFormat:@"Digest realm=\"%@\", qop=\"auth\", algorithm=MD5, nonce=\"%@\"%@", _authenticationRealm, _GenerateDigestNonce(_digestAuthenticationSecret), isStaled ? @", stale=TRUE" : @""] forAdditionalHeader:@"WWW-Authenticate"];
+            [response setValue:[NSString stringWithFormat:@"Digest realm=\"%@\", qop=\"auth\", algorithm=MD5, nonce=\"%@\"%@", _authenticationRealm, _GenerateDigestNonce(_listenerRun.digestSecret), isStaled ? @", stale=TRUE" : @""] forAdditionalHeader:@"WWW-Authenticate"];
         }
     }
 
@@ -2868,38 +3028,13 @@ static BOOL _DigestTargetPartsAgree(NSString *fromCredential, NSString *fromRequ
 }
 
 - (void)processRequest:(WSKRequest *)request completion:(WSKCompletionBlock)completion {
-    WSK_LOG_DEBUG(@"Connection on socket %i processing request \"%@ %@\" with %lu bytes body", _socket, _virtualHEAD ? @"HEAD" : _request.method, _request.path, (unsigned long)_totalBytesRead);
+    WSK_LOG_DEBUG(@"Connection on socket %i processing request \"%@ %@\" with %lu bytes body", _socket, _virtualHEAD ? @"HEAD" : _request.method, _request.logPath, (unsigned long)_totalBytesRead);
 
     if (_handler.asyncProcessBlock) {
         _handler.asyncProcessBlock(request, [completion copy]);
     } else {
         completion(nil);
     }
-}
-
-// http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.25
-// http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.26
-// If-None-Match is a list, and it is compared weakly: a "W/" prefix is stripped from both
-// sides before comparing (RFC 9110 §8.8.3.2). Matching one verbatim value meant a client
-// sending either form revalidated as a miss and re-downloaded the whole body. Candidates
-// must still look like entity-tags, so a stray fragment cannot produce a false match — a
-// wrong "no" here costs a download, a wrong "yes" serves stale content.
-static BOOL _ETagMatchesIfNoneMatch(NSString *responseETag, NSString *ifNoneMatch) {
-    NSString *const responseValue = [responseETag hasPrefix:@"W/"] ? [responseETag substringFromIndex:2] : responseETag;
-
-    for (NSString *candidate in [ifNoneMatch componentsSeparatedByString:@","]) {
-        NSString *trimmed = [candidate stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-
-        if ([trimmed hasPrefix:@"W/"]) {
-            trimmed = [trimmed substringFromIndex:2];
-        }
-
-        if ((trimmed.length >= 2) && [trimmed hasPrefix:@"\""] && [trimmed hasSuffix:@"\""] && [trimmed isEqualToString:responseValue]) {
-            return YES;
-        }
-    }
-
-    return NO;
 }
 
 // RFC 9110 §13.1.3: a recipient MUST ignore If-Modified-Since when If-None-Match is
@@ -2910,11 +3045,7 @@ static BOOL _ETagMatchesIfNoneMatch(NSString *responseETag, NSString *ifNoneMatc
 // which is precisely what the ETag exists to prevent.
 static inline BOOL _CompareResources(NSString *responseETag, NSString *requestETag, NSDate *responseLastModified, NSDate *requestLastModified) {
     if (requestETag) {
-        if (!responseETag) {
-            return NO;
-        }
-
-        return [requestETag isEqualToString:@"*"] || _ETagMatchesIfNoneMatch(responseETag, requestETag);
+        return WSKEntityTagMatchesList(YES, responseETag, requestETag, NO);
     }
 
     // EXACT equality, not "not newer". Answering 304 for an equal-or-OLDER mtime pins a date-only
@@ -2939,72 +3070,55 @@ static inline BOOL _CompareResources(NSString *responseETag, NSString *requestET
     response = [self _responseBySelectingContentEncoding:response forRequest:request];
     BOOL const isRead = [request.method isEqualToString:@"GET"] || [request.method isEqualToString:@"HEAD"];
 
-    // RFC 9110 §13.2.1: If-Match and If-Unmodified-Since apply to EVERY method, and a false
-    // condition owes 412 — on a GET as much as on a PUT. The write verbs evaluate them in
-    // WSKWebDAVServer BEFORE acting, and their success responses carry no entity tag, which is
-    // why this site is gated to the read methods: re-judging a 204 whose precondition already
-    // held would turn every conditional write into a 412. Only a 2xx is judged (§13.2.1 says to
-    // ignore preconditions when the unconditional response would be an error anyway), and the
-    // order is §13.2.2: If-Match, then If-Unmodified-Since in its absence, both ahead of the
-    // If-None-Match / If-Modified-Since pair below. The failure this closes was safe-direction —
-    // the current representation was served to a client asking for exactly-that-representation —
-    // but "the server ignored my precondition" is still the wrong answer to give.
-    if ((response.statusCode >= 200) && (response.statusCode < 300) && isRead) {
-        NSString *const ifMatch = request.headers[@"If-Match"];
-        NSString *const ifUnmodifiedSince = request.headers[@"If-Unmodified-Since"];
+    // Mutations must check preconditions against the old state in the handler.
+    // A file 416 here still represents a successful selection before applying Range.
+    BOOL const rangeFailure = response.statusCode == kWSKHTTPStatusCode_RequestedRangeNotSatisfiable &&
+                              [response isKindOfClass:[WSKFileResponse class]] && response.eTag != nil;
+    if (!isRead || (!_StatusIsSuccessful(response.statusCode) && !rangeFailure)) {
+        return response;
+    }
 
-        if (ifMatch != nil) {
-            // A 2xx read IS a current representation, so "*" holds here by construction.
-            if (!WSKEntityTagMatchesList(YES, response.eTag, ifMatch, YES)) {
-                return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"\"If-Match\" precondition failed for \"%@\"", request.path];
-            }
-        } else if (ifUnmodifiedSince != nil) {
-            NSDate *const limit = WSKParseRFC822(ifUnmodifiedSince);
-            NSDate *const lastModified = response.lastModifiedDate;
+    NSString *const ifMatch = request.headers[@"If-Match"];
+    NSString *const ifUnmodifiedSince = request.headers[@"If-Unmodified-Since"];
 
-            // An unparseable date is ignored (RFC 9110 §13.1.4), and so is a response without a
-            // modification date — which includes one the timestamp seal is deliberately
-            // withholding: inside the bucket a date cannot distinguish two representations, so
-            // it cannot be allowed to refuse one either.
-            if ((limit != nil) && (lastModified != nil) &&
-                (floor(lastModified.timeIntervalSince1970) > floor(limit.timeIntervalSince1970))) {
-                return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"\"If-Unmodified-Since\" precondition failed for \"%@\"", request.path];
-            }
+    if (ifMatch != nil) {
+        // A 2xx read IS a current representation, so "*" holds here by construction.
+        if (!WSKEntityTagMatchesList(YES, response.eTag, ifMatch, YES)) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"\"If-Match\" precondition failed for \"%@\"", request.path];
+        }
+    } else if (ifUnmodifiedSince != nil) {
+        NSDate *const limit = WSKParseRFC822(ifUnmodifiedSince);
+        NSDate *const lastModified = response.lastModifiedDate;
+
+        // An unparseable date is ignored (RFC 9110 §13.1.4), and so is a response without a
+        // modification date — which includes one the timestamp seal is deliberately
+        // withholding: inside the bucket a date cannot distinguish two representations, so
+        // it cannot be allowed to refuse one either.
+        if ((limit != nil) && (lastModified != nil) &&
+            (floor(lastModified.timeIntervalSince1970) > floor(limit.timeIntervalSince1970))) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"\"If-Unmodified-Since\" precondition failed for \"%@\"", request.path];
         }
     }
 
-    // A successful read identifies a current representation even when it has no ETag or body.
-    // With a nil tag, the shared matcher can match only the standalone wildcard (including OWS).
-    // Keep this read-only: a PUT that just created a resource must not become a post-write 412.
-    NSString *const ifNoneMatch = request.ifNoneMatch;
-    BOOL const readWildcardMatches = isRead && (ifNoneMatch != nil) && WSKEntityTagMatchesList(YES, nil, ifNoneMatch, NO);
-
-    if ((response.statusCode >= 200) && (response.statusCode < 300) &&
-        (readWildcardMatches || _CompareResources(response.eTag, ifNoneMatch, response.lastModifiedDate, request.ifModifiedSince))) {
-        NSInteger code = kWSKHTTPStatusCode_PreconditionFailed;
-        if (isRead) {
-            code = kWSKHTTPStatusCode_NotModified;
-        }
-        WSKResponse *const newResponse = [WSKResponse responseWithStatusCode:code];
+    if (_CompareResources(response.eTag, request.ifNoneMatch, response.lastModifiedDate, request.ifModifiedSince)) {
+        WSKResponse *const newResponse = [WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_NotModified];
         newResponse.cacheControlMaxAge = response.cacheControlMaxAge;
         newResponse.lastModifiedDate = response.lastModifiedDate;
         newResponse.eTag = response.eTag;
 
-        if (code == kWSKHTTPStatusCode_NotModified) {
-            // RFC 9110 section 15.4.5: preserve the cache metadata a 200 would have sent.
-            // ETag and Last-Modified already use typed properties above. Enumerate because the
-            // additional-header dictionary's lookup is case-sensitive, unlike HTTP field names.
-            // Do not copy arbitrary headers: payload framing or encoding from the discarded
-            // response must not leak into this bodyless 304 (nor cache policy into a 412).
-            [response.additionalHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *header, NSString *value, BOOL *stop) {
-                NSString *const name = [header lowercaseString];
+        // RFC 9110 section 15.4.5: preserve the cache metadata a 200 would have sent.
+        // ETag and Last-Modified already use typed properties above. Enumerate because the
+        // additional-header dictionary's lookup is case-sensitive, unlike HTTP field names.
+        // Do not copy arbitrary headers: payload framing or encoding from the discarded
+        // response must not leak into this bodyless 304 (nor cache policy into a 412).
+        [response.additionalHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *header, NSString *value, BOOL *stop) {
+            NSString *const name = [header lowercaseString];
 
-                if ([name isEqualToString:@"cache-control"] || [name isEqualToString:@"content-location"] ||
-                    [name isEqualToString:@"date"] || [name isEqualToString:@"expires"] || [name isEqualToString:@"vary"]) {
-                    [newResponse setValue:value forAdditionalHeader:header];
-                }
-            }];
-        }
+            if ([name isEqualToString:@"cache-control"] || [name isEqualToString:@"content-location"] ||
+                [name isEqualToString:@"date"] || [name isEqualToString:@"expires"] || [name isEqualToString:@"vary"]) {
+                [newResponse setValue:value forAdditionalHeader:header];
+            }
+        }];
 
         WSK_DCHECK(newResponse);
         return newResponse;
@@ -3072,7 +3186,7 @@ static inline BOOL _CompareResources(NSString *responseETag, NSString *requestET
 #endif /* ifdef __WEBSERVERKIT_ENABLE_TESTING__ */
 
     if (_request) {
-        WSK_LOG_VERBOSE(@"[%@] %@ %i \"%@ %@\" (%lu | %lu)", self.localAddressString, self.remoteAddressString, (int)_statusCode, _virtualHEAD ? @"HEAD" : _request.method, _request.path, (unsigned long)_totalBytesRead, (unsigned long)_totalBytesWritten);
+        WSK_LOG_VERBOSE(@"[%@] %@ %i \"%@ %@\" (%lu | %lu)", self.localAddressString, self.remoteAddressString, (int)_statusCode, _virtualHEAD ? @"HEAD" : _request.method, _request.logPath, (unsigned long)_totalBytesRead, (unsigned long)_totalBytesWritten);
     } else {
         WSK_LOG_VERBOSE(@"[%@] %@ %i \"(invalid request)\" (%lu | %lu)", self.localAddressString, self.remoteAddressString, (int)_statusCode, (unsigned long)_totalBytesRead, (unsigned long)_totalBytesWritten);
     }

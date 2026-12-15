@@ -130,7 +130,9 @@ typedef void (^WSKBodyReaderCompletionBlock)(NSData *_Nullable data, NSError *_N
 
 /**
  *  Sets the caching hint for the response using the "Cache-Control" header.
- *  This value is expressed in seconds.
+ *  This value is expressed in seconds. A positive age selects private caching
+ *  for HTTP-authenticated content and public caching otherwise. An explicit
+ *  Cache-Control header supplied by the handler takes precedence.
  *
  *  The default value is 0 i.e. "no-cache".
  */
@@ -181,7 +183,9 @@ typedef void (^WSKBodyReaderCompletionBlock)(NSData *_Nullable data, NSError *_N
 
 /**
  *  Sets an additional HTTP header on the response.
- *  Pass a nil value to remove an additional header.
+ *  Pass a nil value to remove an additional header. The serializer controls
+ *  Content-Length, Transfer-Encoding, Connection and Keep-Alive and ignores
+ *  additional values for these fields.
  *
  *  @warning Do not attempt to override the primary headers used
  *  by WSKResponse like "Content-Type", "ETag", etc...

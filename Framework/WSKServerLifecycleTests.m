@@ -917,21 +917,14 @@ static NSString *ReadOneReply(int fd) {
     return reply ? reply : @"";
 }
 
-// A connection reads the server's handler array LIVE, at match time, for every request it serves —
-// the one piece of server configuration missing from the accept-time snapshot that the ivar block
-// exists for. Handlers may be re-registered once the server is stopped (the header forbids it only
-// "while the server is running", and -stop nils the options the assertion guards on), but -stop
-// does not wait on connections, so a kept-alive connection outlives that stop and keeps reading the
-// array while another thread rewrites it. The deterministic half is pinned here: the second request
-// on a connection accepted under one handler set was answered by a set registered afterwards. The
-// same live read is also a data race, and reproduced as a SIGSEGV under concurrent mutation; a
-// crash cannot be asserted on, so this pins the observable that shares its cause.
-- (void)testConnectionServesTheHandlersItWasAcceptedUnder {
+- (void)testStopRevokesIdleConnectionsAcrossRestarts {
+    __block NSUInteger invocations = 0;
     WSKWebServer *server = [[WSKWebServer alloc] init];
     [server addHandlerForMethod:@"GET"
                            path:@"/which"
                    requestClass:[WSKRequest class]
                    processBlock:^WSKResponse *(WSKRequest *request) {
+                       ++invocations;
                        return [WSKDataResponse responseWithText:@"SESSION-ONE"];
                    }];
 
@@ -949,23 +942,98 @@ static NSString *ReadOneReply(int fd) {
     XCTAssertTrue([firstReply containsString:@"SESSION-ONE"], @"the connection is serving under the first handler set: %@", firstReply);
     XCTAssertTrue([firstReply rangeOfString:@"keep-alive" options:NSCaseInsensitiveSearch].location != NSNotFound, @"…and was offered for reuse: %@", firstReply);
 
-    // Contract-legal: the server is stopped, so -isRunning is NO and the mutation assertion passes.
     [server stop];
     [server removeAllHandlers];
-    [server addHandlerForMethod:@"GET"
-                           path:@"/which"
-                   requestClass:[WSKRequest class]
-                   processBlock:^WSKResponse *(WSKRequest *request) {
-                       return [WSKDataResponse responseWithText:@"SESSION-TWO"];
-                   }];
-
-    XCTAssertEqual(send(fd, bytes, strlen(bytes), 0), (ssize_t)strlen(bytes));
-    NSString *const secondReply = ReadOneReply(fd);
+    [server addDefaultHandlerForMethod:@"GET" requestClass:[WSKRequest class] processBlock:^WSKResponse *(WSKRequest *next) {
+        ++invocations;
+        return [WSKDataResponse responseWithText:@"SESSION-TWO"];
+    }];
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    send(fd, bytes, strlen(bytes), 0); // May already have closed.
+    XCTAssertEqualObjects(ReadOneReply(fd), @"");
     close(fd);
+    XCTAssertEqual(invocations, (NSUInteger)1);
+    XCTAssertTrue([SendRawRequest(server.port, @"GET /which HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") containsString:@"SESSION-TWO"]);
+    [server stop];
+}
 
-    XCTAssertFalse([secondReply containsString:@"SESSION-TWO"],
-                   @"a connection accepted under one handler set must never be answered by handlers registered after it: %@",
-                   secondReply);
+- (void)testStopClosesAcceptedSocketsBeforeTheirFirstRequest {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    gConnectionEvents = [NSMutableArray array];
+    [server addDefaultHandlerForMethod:@"GET" requestClass:[WSKRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+        XCTFail(@"No work was admitted before shutdown");
+        return [WSKResponse response];
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionClass: [LifecycleProbeConnection class], WSKOption_ConnectionIdleTimeout: @0};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    int const fd = ConnectToLocalhostPort(server.port);
+    XCTAssertGreaterThanOrEqual(fd, 0);
+    BOOL opened = NO;
+    for (NSUInteger i = 0; i < 200 && !opened; i++) {
+        @synchronized (gConnectionEvents) {
+            opened = [gConnectionEvents containsObject:@"open"];
+        }
+        if (!opened) {
+            usleep(10000);
+        }
+    }
+    XCTAssertTrue(opened);
+    [server stop];
+    BOOL eof = NO;
+    XCTAssertEqual(ReadToEOF(fd, &eof).length, (NSUInteger)0);
+    XCTAssertTrue(eof);
+    close(fd);
+}
+
+- (void)testStopAllowsAdmittedResponseButRefusesBufferedNextRequest {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    XCTestExpectation *const entered = [self expectationWithDescription:@"First handler entered"];
+    __block WSKCompletionBlock finish = nil;
+    [server addDefaultHandlerForMethod:@"GET" requestClass:[WSKRequest class] asyncProcessBlock:^(WSKRequest *request, WSKCompletionBlock completion) {
+        XCTAssertEqualObjects(request.path, @"/first");
+        finish = [completion copy];
+        [entered fulfill];
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionKeepAliveTimeout: @10};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    int const fd = ConnectToLocalhostPort(server.port);
+    const char *bytes = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    XCTAssertEqual(send(fd, bytes, strlen(bytes), 0), (ssize_t)strlen(bytes));
+    [self waitForExpectationsWithTimeout:3 handler:nil];
+    [server stop];
+    if (finish) {
+        finish([WSKDataResponse responseWithText:@"ADMITTED"]);
+        finish = nil;
+    }
+    BOOL eof = NO;
+    NSString *const reply = [[NSString alloc] initWithData:ReadToEOF(fd, &eof) encoding:NSUTF8StringEncoding];
+    XCTAssertTrue(eof);
+    XCTAssertTrue([reply hasSuffix:@"\r\n\r\nADMITTED"], @"%@", reply);
+    XCTAssertFalse([reply.lowercaseString containsString:@"keep-alive"]);
+    close(fd);
+}
+
+- (void)testScopedListenerAndUploadOptionsFailClosed {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    for (NSDictionary *options in @[@{WSKOption_BindToInterface: @"wsk-missing"},
+                                     @{WSKOption_BindToInterface: @"lo0", WSKOption_BindToLocalhost: @YES},
+                                     @{WSKOption_BindToInterface: @"lo0", WSKOption_RequestNATPortMapping: @YES},
+                                     @{WSKOption_AllowedOrigins: @[@"https://localhost/path"]},
+                                     @{WSKOption_AllowedOrigins: @[@1]},
+                                     @{WSKOption_AllowedOrigins: @[@"https://localhost:"]},
+                                     @{WSKOption_MaxInFlightUploadSize: @(-1)},
+                                     @{WSKOption_MaxUploadSize: @(-1)}, @{WSKOption_MaxUploadSize: @0.5}]) {
+        NSError *error = nil;
+        XCTAssertFalse([server startWithOptions:options error:&error], @"%@", options);
+        XCTAssertNotNil(error);
+        [server stop];
+    }
+    [server addGETHandlerForPath:@"/" staticData:UTF8Data(@"local") contentType:nil cacheAge:0];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToInterface: @"lo0"};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    XCTAssertEqualObjects(server.serverURL.host, @"127.0.0.1");
+    XCTAssertTrue([SendRawRequest(server.port, @"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") hasSuffix:@"local"]);
+    [server stop];
 }
 
 @end

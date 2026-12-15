@@ -192,7 +192,7 @@ WSKWebUploader is a subclass of ```WSKWebServer``` that provides a ready-to-use 
 
 Each browser tab uploads up to four files concurrently, with additional files queued automatically. Uploads save progress in 1 MiB chunks and reconnect after interruptions. After reloading the page, select the same file in the same folder to resume; its SHA-256 content identity is checked first. Individual uploads can be cancelled while queued or in progress.
 
-Resumable sessions default to a private cache outside the share and expire after 24 hours without progress. Completed files are published atomically. Hosts can configure `resumableUploadDirectory` and `resumableUploadTimeout` before starting. See the [resumable upload documentation](Scripts/ResumableUploads/README.md) for limits, protocol details, cleanup, and validation. Existing multipart uploads and WebDAV PUT remain supported with their existing behavior.
+Resumable sessions default to a private cache outside the share and expire after 24 hours without progress. Completed files are published atomically. Hosts can configure `resumableUploadDirectory` and `resumableUploadTimeout` before starting. See the [resumable upload documentation](Scripts/ResumableUploads/README.md) for limits, protocol details, cleanup, and validation. Cancellation sends DELETE directly. It never retries creation or removes a file that has already been published. The browser retries failed receipt cleanup separately from the active upload queue.
 
 Simply instantiate and run a ```WSKWebUploader``` instance then visit ```http://{YOUR-IOS-DEVICE-IP-ADDRESS}/``` from your web browser:
 
@@ -222,7 +222,11 @@ WebDAV Server in iOS Apps
 
 WSKWebDAVServer is a subclass of ```WSKWebServer``` that provides a class 1 compliant [WebDAV](https://en.wikipedia.org/wiki/WebDAV) server. This lets users upload, download, delete files and create directories from a directory inside your iOS app's sandbox using any WebDAV client like [Transmit](https://panic.com/transmit/) (Mac), [ForkLift](http://binarynights.com/forklift/) (Mac) or [CyberDuck](http://cyberduck.io/) (Mac / Windows).
 
-WSKWebDAVServer should also work with the [macOS Finder](http://support.apple.com/kb/PH13859) as it is partially class 2 compliant (but only when the client is the macOS WebDAV implementation).
+Finder can acquire, refresh and release exclusive depth-zero write locks on existing resources. All DAV clients must supply matching lock tokens when modifying those resources. Locks last up to 600 seconds per grant and apply to one server instance. Direct filesystem edits, a separate uploader and other server instances do not participate. This is partial class 2 support.
+
+PROPFIND supports depths 0 and 1. Depth 0 reads only the target. A depth 1 listing over 32,768 entries or 8 MiB of XML returns 507. XML request bodies are limited to 256 KiB after decoding. PROPPATCH preserves structured properties and rejects malformed updates without rewriting existing metadata. The stored property limit is 64 KiB per item.
+
+For COPY and MOVE, use a local path or a destination with the same scheme, host and effective port. Configure an external origin explicitly for a reverse proxy. Send `Overwrite: T` to allow MOVE to replace a destination. COPY allows replacement by default. Both methods reject invalid Overwrite values.
 
 Simply instantiate and run a ```WSKWebDAVServer``` instance then connect to ```http://{YOUR-IOS-DEVICE-IP-ADDRESS}/``` using a WebDAV client:
 
@@ -273,12 +277,25 @@ LAN Sharing and Long-Lived File Serving
 
 WebServerKit is intended for trusted local networks. For short sharing sessions, start and stop the uploader and WebDAV server together, and handle startup errors from either server. Their ports and lifetimes are independent. Test background transitions and local-network permissions on a real iOS device; simulator results do not cover those conditions.
 
-For a long-lived binary server:
+Stopping a listener closes idle sockets and discards queued requests. Requests whose headers were admitted before shutdown can finish. HTTP/1.1 clients must send one nonempty `Host` header. HTTP/1.0 clients may omit it.
+
+### Choosing LAN settings
+
+* For an on-device proxy, set `WSKOption_BindToLocalhost` to `@YES`. To listen on a specific interface, use `WSKOption_BindToInterface` with the BSD name selected by your app. Startup fails if that interface is unavailable. Both IPv4 and IPv6 listening sockets are scoped to it. Bonjour announcements are independent.
+* By default the server listens on all interfaces without authentication, and automatic NAT port mapping is off. Keep port mapping off for local sharing. For writable shares, consider a fresh credential for each session. HTTP authentication does not encrypt file contents.
+* `WSKOption_AllowedHostNames` controls which destination names the server accepts. It cannot restrict the client's network. If a trusted proxy changes the scheme or port, add the external origin to `WSKOption_AllowedOrigins`, for example `@[@"https://files.local:8443"]`. This applies to uploader browser checks and absolute WebDAV destinations. The library ignores forwarded headers.
+* `WSKOption_MaxUploadSize` caps decoded file bytes per request, summed across multipart files, and the declared length of a resumable upload. `WSKOption_MaxInFlightUploadSize` caps the combined file bytes staged by active requests on one listener. Both are integer byte counts and default to zero for unlimited transfers within the existing protocol limits. Known oversized requests receive 413 before 100 Continue. Streamed bodies are checked as decoded file bytes arrive.
+* The in-flight budget includes each resumable PATCH chunk until request release. Persisted sessions have their own limits. Published files continue to consume space after the request ends. Apps that need a total storage quota should enforce it when publishing files.
+
+### File serving
+
+For a long-lived binary server, use these settings.
 
 * Register read-only GET handlers with Range support for interrupted downloads. Prefer immutable, versioned filenames. Publish completed files with an atomic rename on the same filesystem; never overwrite a file in place while it is being served. Retain older versions while clients may still be downloading them.
-* Set `WSKOption_ConnectionKeepAliveTimeout` to a positive value such as `@5.0` to reuse eligible connections. It defaults to zero. Reuse requires a request without `Content-Length` or `Transfer-Encoding`, an HTTP/1.1 client, and a response with a known length; uploads still close their connection after the response.
+* Set `WSKOption_ConnectionKeepAliveTimeout` to a positive value such as `@5.0` to reuse eligible connections. It defaults to zero. Its deadline runs independently of the idle timeout and ends at the first byte of the next request. Reuse requires a request without `Content-Length` or `Transfer-Encoding`, an HTTP/1.1 client, and a response with a known length; uploads still close their connection after the response.
 * Keep a finite `WSKOption_ConnectionIdleTimeout` (the default is 30 seconds). Both timeout options reject negative, non-finite, and excessively large values through `startWithOptions:error:`.
-* If a local reverse proxy uses a custom hostname, include it in `WSKOption_AllowedHostNames`. Bind to localhost when only that proxy should reach the server.
+* Positive cache ages default to private caching when HTTP authentication is enabled or an Authorization header is present. An explicit Cache-Control header overrides this choice.
+* Custom write handlers must check preconditions against the old state before mutating it, under the same lock used for the change. The server automatically evaluates response validators only for GET and HEAD. Only GET applies byte ranges. The serializer suppresses content for HEAD, 1xx, 204, 205 and 304 and controls all connection and length headers.
 * Monitor `+[WSKWebServer reservedInMemoryByteCount]`. It should return to zero after requests and any retained request or multipart objects are released. This is the library's shared reservation budget, not total process memory; there is deliberately no reset API.
 
 Bonjour discovery failures can be handled through the optional delegate method below. The error identifies registration or resolution in `userInfo[@"BonjourOperation"]` and preserves the underlying error code/domain. It does not mean HTTP startup failed: the server can continue serving through its direct address. Notifications run on the main thread, at most once per listener start, and queued notifications from a stopped or restarted listener are discarded. An immediate discovery failure may arrive before `webServerDidStart:`.

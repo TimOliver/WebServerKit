@@ -230,11 +230,31 @@ extern NSString *WSKDescribeData(NSData *data, NSString *contentType);
 extern NSString *WSKComputeMD5Digest(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL includeService);
 
+@interface WSKUploadBudget : NSObject
+@property (nonatomic, readonly) NSUInteger usedBytes;
+@property (nonatomic, readonly) NSUInteger remainingBytes;
+- (instancetype)initWithLimit:(NSUInteger)limit;
+@end
+
+// One independent admission and authentication lifetime per pair of listening sockets.
+@interface WSKListenerRun : NSObject
+@property (atomic, readonly, getter=isRevoked) BOOL revoked;
+- (void)registerConnection:(WSKConnection *)connection;
+- (void)revoke;
+@end
+
 @interface WSKConnection ()
+- (void)closeIfWaitingForRequest;
 - (instancetype)initWithServer:(WSKWebServer *)server localAddress:(NSData *)localAddress remoteAddress:(NSData *)remoteAddress socket:(CFSocketNativeHandle)socket;
 @end
 
 @interface WSKWebServer ()
+@property (nonatomic, readonly) WSKListenerRun *listenerRun;
+@property (nonatomic, readonly) NSUInteger maximumUploadSize;
+@property (nonatomic, readonly, nullable) WSKUploadBudget *uploadBudget;
+@property (nonatomic, readonly, nullable) NSArray<NSString *> *allowedOrigins;
+- (nullable WSKResponse *)preflightRequest:(WSKRequest *)request;
+- (BOOL)acceptsOrigin:(NSString *)origin forRequest:(WSKRequest *)request;
 @property (nonatomic, readonly) NSMutableArray<WSKHandler *> *handlers;
 @property (nonatomic, readonly, nullable) NSString *serverName;
 @property (nonatomic, readonly, nullable) NSSet<NSString *> *allowedHostNames;
@@ -256,6 +276,15 @@ extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL include
 @end
 
 @interface WSKRequest ()
+@property (nonatomic) NSUInteger maximumUploadSize;
+@property (nonatomic, nullable) WSKUploadBudget *uploadBudget;
+- (BOOL)reserveUploadBytes:(NSUInteger)bytes;
+@property (nonatomic, copy, nullable) NSArray<NSString *> *allowedOrigins;
+@property (nonatomic, copy, nullable) NSString *effectiveAuthority;
+@property (nonatomic, readonly) NSString *logPath;
+- (NSUInteger)maximumBodyLength;
+- (BOOL)hasEncodedBody;
+- (BOOL)prefersGzipContentEncoding;
 @property (nonatomic, readonly) BOOL usesChunkedTransferEncoding;
 @property (nonatomic, getter=isVirtualHEAD) BOOL virtualHEAD;
 @property (nonatomic, readonly) BOOL acceptsIdentityContentEncoding;

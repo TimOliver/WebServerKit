@@ -76,9 +76,23 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 /**
- *  The WSKWebDAVServer subclass of WSKWebServer implements a class 1 compliant
- *  WebDAV server. It is also partially class 2 compliant but only when the
- *  client is the OS X WebDAV implementation (so it can work with the OS X Finder).
+ *  WSKWebDAVServer provides WebDAV class 1 operations and advertises partial
+ *  class 2 support to macOS Finder. Finder can acquire, refresh and release
+ *  exclusive Depth: 0 write locks on existing resources. A server instance
+ *  holds up to 256 locks in memory, each for up to 600 seconds per grant.
+ *  All DAV clients must submit the matching token in the If header to change
+ *  locked resources, including children removed by a collection operation.
+ *  These locks coordinate writes through this instance only. Other servers
+ *  and direct filesystem changes are outside their scope.
+ *
+ *  PROPFIND accepts Depth: 0 or 1. A Depth: 1 listing returns 507 if it
+ *  exceeds 32,768 directory entries or 8 MiB of XML. A Depth: 0 request
+ *  reads only the target. XML request bodies are limited to 256 KiB after
+ *  decoding. PROPPATCH stores up to 64 KiB of serialized properties per item.
+ *
+ *  Absolute COPY and MOVE destinations must match the request origin or an
+ *  alias in WSKOption_AllowedOrigins. MOVE requires an explicit Overwrite: T
+ *  to replace an existing item. COPY permits replacement by default.
  *
  *  See the README.md file for more information about the features of WSKWebDAVServer.
  */

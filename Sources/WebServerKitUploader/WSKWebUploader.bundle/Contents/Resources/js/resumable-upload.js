@@ -5,6 +5,7 @@
   var PREFIX = 'wsk-upload-v1:';
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   var CHUNK = 1024 * 1024;
+  var MAX_CLEANUP = 128;
   var MAX_FILE = 8 * 1024 * 1024 * 1024;
   var LIFETIME = 24 * 60 * 60 * 1000;
 
@@ -38,9 +39,8 @@
     this.storage = null;
     try { this.storage = root.localStorage; } catch (e) { /* Private mode may refuse storage. */ }
     var self = this;
-    this.records().forEach(function(record) {
-      if (record.cancelled) self.cleanup(record);
-    });
+    this.retryCleanup();
+    if (root.addEventListener) root.addEventListener('online', function() { self.retryCleanup(); });
   }
 
   Queue.supported = function() {
@@ -102,7 +102,7 @@
   };
 
   Queue.prototype.add = function(file, path, context) {
-    if (this.jobs.length >= 128) throw new Error('Please finish or cancel some uploads before adding more files.');
+    if (this.jobs.filter(function(job) { return !job.hidden; }).length >= 128) throw new Error('Please finish or cancel some uploads before adding more files.');
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_FILE) throw new Error('Each file must be 8 GiB or smaller.');
     try { encodeURIComponent(file.name); encodeURIComponent(path); } catch (e) {
       throw new Error('The file or folder name contains an unsupported character.');
@@ -128,9 +128,12 @@
   Queue.prototype.pump = function() {
     if (this.suspended) return;
     var self = this;
+    // A backlog of unreachable cleanup requests must leave slots for uploads.
+    var cleaning = this.jobs.some(function(job) { return job.hidden && job.active; });
     this.jobs.slice().some(function(job) {
       if (self.active >= 4) return true;
-      if (!job.active && !job.paused && !job.finished) {
+      if (!job.active && !job.paused && !job.finished && !(job.hidden && cleaning)) {
+        if (job.hidden) cleaning = true;
         job.active = true;
         self.active++;
         self.advance(job);
@@ -244,9 +247,9 @@
     if (job.cancelling) { this.removeSession(job); return; }
     if (!job.sha256) { this.hash(job); return; }
     if (!job.record) {
-      var records = this.records();
+      var records = this.records().filter(function(record) { return !record.cancelled; });
       var match = records.filter(function(record) {
-        return !record.cancelled && record.path === job.path && record.name === job.file.name &&
+        return record.path === job.path && record.name === job.file.name &&
           record.size === job.file.size && record.sha256 === job.sha256;
       })[0];
       if (match && this.jobs.some(function(other) { return other !== job && other.record && other.record.key === match.key; })) {
@@ -287,10 +290,13 @@
     // Persist uncertainty before sending: a reload can interrupt any callback.
     var previouslyUncertain = job.record.createUncertain === true ||
       (job.record.createUncertain === undefined && job.record.started);
+    // Even after this attempt succeeds, the original request may still arrive.
+    if (previouslyUncertain) job.record.lateCreatePossible = true;
     job.record.started = true;
     job.record.createUncertain = true;
     this.save(job.record);
-    this.state(job, job.cancelling ? 'Cancelling' : 'Connecting');
+    this.state(job, 'Connecting');
+    if (job.cancelling || job.finished || this.suspended) return;
     this.request(job, 'POST', '/uploads', {
       'Upload-Key': job.record.key,
       'Upload-Length': String(job.record.size),
@@ -310,8 +316,7 @@
         job.record.createUncertain = false;
         self.save(job.record);
         job.needHead = false;
-        if (job.cancelling) self.removeSession(job);
-        else self.patch(job);
+        self.patch(job);
       } else {
         // A definite refusal only resolves this attempt. It cannot erase a lost
         // response from an earlier creation, which may still have made a session.
@@ -319,7 +324,7 @@
           job.record.createUncertain = false;
           self.save(job.record);
         }
-        if (xhr.status === 409 && !job.cancelling) self.pause(job, 'The saved upload does not match the server session');
+        if (xhr.status === 409) self.pause(job, 'The saved upload does not match the server session');
         else self.failedRequest(job, xhr);
       }
     });
@@ -362,12 +367,6 @@
 
   Queue.prototype.failedRequest = function(job, xhr) {
     var self = this;
-    if (job.cancelling) {
-      // Retain a bounded cleanup record for the next page load. The server's
-      // expiration is the final backstop while the device is unavailable.
-      this.finish(job);
-      return;
-    }
     if (xhr.status === 401 || xhr.status === 403) {
       this.pause(job, 'Authentication or permission is required');
       return;
@@ -402,11 +401,39 @@
     this.state(job, 'Complete', 100);
     // First record completion as cleanup-only. A reload must never re-submit a
     // fully published file merely because its final receipt DELETE was lost.
-    record.cancelled = true;
-    this.save(record);
+    this.saveCleanup(record);
     if (this.options.ondone) this.options.ondone(job);
     this.finish(job);
     this.cleanup(record);
+  };
+
+  Queue.prototype.saveCleanup = function(record) {
+    record.cancelled = true;
+    record.cleanupSince = Date.now();
+    this.save(record);
+    this.cleanupRecords();
+  };
+
+  Queue.prototype.cleanupRecords = function() {
+    var self = this;
+    var records = this.records().filter(function(record) { return record.cancelled; });
+    // Server expiry handles the oldest failed DELETEs. Never make these records
+    // resumable or evict a live upload to free space for a receipt.
+    if (records.length > MAX_CLEANUP) {
+      records.sort(function(a, b) { return (a.cleanupSince || 0) - (b.cleanupSince || 0); });
+      records.splice(0, records.length - MAX_CLEANUP).forEach(function(record) {
+        self.forget(record);
+        self.jobs = self.jobs.filter(function(job) {
+          return !job.hidden || job.active || job.record.key !== record.key;
+        });
+      });
+    }
+    return records;
+  };
+
+  Queue.prototype.retryCleanup = function() {
+    var self = this;
+    this.cleanupRecords().forEach(function(record) { self.cleanup(record); });
   };
 
   Queue.prototype.cleanup = function(record) {
@@ -425,8 +452,7 @@
       this.finish(job);
       return;
     }
-    job.record.cancelled = true;
-    this.save(job.record);
+    this.saveCleanup(job.record);
     this.state(job, 'Cancelling');
     if (job.active) this.removeSession(job);
     else this.pump();
@@ -434,13 +460,11 @@
 
   Queue.prototype.removeSession = function(job) {
     var self = this;
-    if (!job.record.created && job.record.createUncertain !== false) {
-      // Creation might have reached the server even if its response did not.
-      // Repeat the same key, then delete the resulting session; never upload.
-      this.create(job);
-      return;
-    }
-    this.request(job, 'DELETE', '/uploads/' + job.record.key, {}, null, function(xhr) {
+    // Never repeat creation to discover a session. POST publishes empty files.
+    // If DELETE wins the race, ask the server to reject the delayed POST.
+    var uncertain = job.record.lateCreatePossible || (!job.record.created && job.record.createUncertain !== false);
+    var headers = uncertain ? { 'Upload-Cancel': '1' } : {};
+    this.request(job, 'DELETE', '/uploads/' + job.record.key, headers, null, function(xhr) {
       if (xhr.status === 204 || xhr.status === 404 || xhr.status === 410) self.forget(job.record);
       self.finish(job);
     });
@@ -458,6 +482,7 @@
 
   Queue.prototype.resume = function() {
     this.suspended = false;
+    this.retryCleanup();
     this.pump();
   };
 

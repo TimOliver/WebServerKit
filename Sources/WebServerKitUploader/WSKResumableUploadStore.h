@@ -22,6 +22,7 @@ typedef BOOL (^WSKResumableUploadJournalBlock)(NSString *finalPath, NSString *st
 typedef WSKResponse *_Nullable (^WSKResumableUploadPublicationBlock)(NSString *temporaryPath, NSDictionary<NSString *, NSString *> *metadata, WSKResumableUploadJournalBlock journal);
 
 @interface WSKResumableUploadStore : NSObject
++ (nullable WSKResponse *)preflightRequest:(WSKRequest *)request;
 - (instancetype)initWithDirectory:(NSString *)directory uploadDirectory:(NSString *)uploadDirectory expirationInterval:(NSTimeInterval)expirationInterval;
 - (WSKResponse *)processRequest:(WSKRequest *)request validate:(WSKResumableUploadValidationBlock)validate publish:(WSKResumableUploadPublicationBlock)publish;
 - (void)cleanupExpiredUploads;

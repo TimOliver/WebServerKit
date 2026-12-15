@@ -54,7 +54,10 @@
     [server addDefaultHandlerForMethod:@"GET"
                           requestClass:[WSKRequest class]
                           processBlock:^WSKResponse *(WSKRequest *request) {
-                              return [WSKDataResponse responseWithText:@"secret-body"];
+                              WSKResponse *const response = [WSKDataResponse responseWithText:@"secret-body"];
+                              response.cacheControlMaxAge = 60;
+                              response.eTag = @"\"private\"";
+                              return response;
                           }];
     NSDictionary *options = @{
         WSKOption_Port: @0,
@@ -87,6 +90,11 @@
     NSString *authReply = [[NSString alloc] initWithData:ReadToEOF(authFd, &authSawEOF) encoding:NSUTF8StringEncoding];
     XCTAssertTrue(ReplyHasStatus(authReply, 200), @"expected 200 with valid credentials, got: %@", authReply);
     XCTAssertTrue([authReply containsString:@"secret-body"], @"expected the body with valid credentials, got: %@", authReply);
+    XCTAssertTrue([authReply.lowercaseString containsString:@"cache-control: max-age=60, private"]);
+    NSString *const conditional = [NSString stringWithFormat:@"GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: bAsIC %@\r\nIf-None-Match: *\r\n\r\n", credentials];
+    NSString *const cached = SendRawRequest(server.port, conditional);
+    XCTAssertTrue(ReplyHasStatus(cached, 304));
+    XCTAssertTrue([cached.lowercaseString containsString:@"cache-control: max-age=60, private"]);
     close(authFd);
 
     [server stop];
@@ -188,6 +196,16 @@
     XCTAssertTrue(ReplyHasStatus(ok, 200), @"an RFC 7616 qop=auth credential must authenticate, got: %@", ok);
     XCTAssertTrue([ok containsString:@"secret-body"], @"expected the body with valid credentials, got: %@", ok);
 
+    XCTAssertTrue(ReplyHasStatus(get(authorization(@"00000001", @"0a4f113b", qopResponse)), 401));
+    BOOL sawTwo = NO;
+    for (NSString *count in @[@"00000003", @"00000002", @"00000002", @"00000000", @"4"]) {
+        NSString *const proof = WSKComputeMD5Digest(@"%@:%@:%@:%@:%@:%@", ha1, nonce, count, @"0a4f113b", @"auth", ha2);
+        NSString *const header = [authorization(count, @"0a4f113b", proof) stringByReplacingOccurrencesOfString:@"Digest " withString:@"dIgEsT "];
+        BOOL const valid = [count isEqualToString:@"00000003"] || ([count isEqualToString:@"00000002"] && !sawTwo);
+        sawTwo = sawTwo || [count isEqualToString:@"00000002"];
+        XCTAssertTrue(ReplyHasStatus(get(header), valid ? 200 : 401), @"Unexpected result for count %@", count);
+    }
+
     // The nonce count and client nonce must be part of what is hashed, not decoration: a header
     // whose nc says one thing while the digest was computed over another must not authenticate.
     NSString *wrongCount = get(authorization(@"00000002", @"0a4f113b", qopResponse));
@@ -207,6 +225,8 @@
     NSString *legacyHeader = [NSString stringWithFormat:@"Authorization: Digest username=\"user\", realm=\"test\", nonce=\"%@\", uri=\"/secret\", response=\"%@\"", nonce, legacyResponse];
     NSString *legacy = get(legacyHeader);
     XCTAssertTrue(ReplyHasStatus(legacy, 200), @"the RFC 2069 form must keep working beside qop: %@", legacy);
+
+    XCTAssertTrue(ReplyHasStatus(get(legacyHeader), 401));
 
     // A qop this server never offered cannot be honoured: auth-int hashes the body, which is not
     // what HA2 above is, so accepting it would be authenticating against the wrong digest.
@@ -402,8 +422,9 @@
     // The name is what carries the defence, and the assertions above still prove it does.
     XCTAssertFalse(ReplyHasStatus(get([NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port + 1]), 421), @"a differing port on an accepted name should no longer be refused");
 
-    // No Host at all is allowed: HTTP/1.0 and native clients omit it, and rebinding needs a
-    // browser, which never does.
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET / HTTP/1.1\r\n\r\n"), 400));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET / HTTP/1.1\r\nHost: \t\r\n\r\n"), 400));
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"GET http://localhost/ HTTP/1.1\r\n\r\n"), 400));
     XCTAssertTrue([SendRawRequest(server.port, @"GET / HTTP/1.0\r\n\r\n") containsString:@"served"], @"a request with no Host should be allowed");
 
     [server stop];

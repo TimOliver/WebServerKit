@@ -15,6 +15,8 @@ static const unsigned long long WSKResumeFileLimit = 8ULL * 1024 * 1024 * 1024;
 static const unsigned long long WSKResumeAggregateLimit = 32ULL * 1024 * 1024 * 1024;
 static const NSUInteger WSKResumeActiveLimit = 32;
 static const NSUInteger WSKResumeReceiptLimit = 128;
+static const NSUInteger WSKResumeCancellationLimit = 128;
+static NSString *const WSKResumeCancellationPrefix = @".cancelled-";
 
 NSString *WSKResumableStagingDirectory(NSString *uploadRoot, BOOL create, NSError **error) {
     char resolved[PATH_MAX];
@@ -173,8 +175,12 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
 @implementation WSKResumableFileRequest {
     NSUInteger _receivedResumeBytes;
 }
+- (NSUInteger)maximumBodyLength {
+    NSUInteger const limit = super.maximumBodyLength;
+    return limit ? MIN(limit, WSKResumeChunkLimit) : WSKResumeChunkLimit;
+}
 - (BOOL)open:(NSError **)error {
-    if (self.contentLength != NSUIntegerMax && self.contentLength > WSKResumeChunkLimit) {
+    if (self.contentLength != NSUIntegerMax && self.contentLength > self.maximumBodyLength) {
         if (error) {
             *error = [NSError errorWithDomain:kWSKErrorDomain code:kWSKRequestBodyError_TooLarge userInfo:nil];
         }
@@ -660,10 +666,56 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
     return [[NSFileManager defaultManager] removeItemAtPath:path error:error];
 }
 
+// Serialize ambiguous cancellation and creation under the same directory lock.
+// A marker is independent of the session so DELETE can arrive first. Never
+// retain a payload, path or destination name for a cancelled UUID.
+- (BOOL)_rememberCancellation:(NSString *)identifier error:(NSError **)error {
+    NSString *const marker = [WSKResumeCancellationPrefix stringByAppendingString:identifier];
+    NSArray<NSString *> *const names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:_directory error:error];
+    if (!names) return NO;
+    NSString *oldest = nil;
+    NSTimeInterval oldestTime = 0;
+    NSUInteger count = 0;
+    for (NSString *name in names) {
+        if (![name hasPrefix:WSKResumeCancellationPrefix] || !WSKResumeUUID([name substringFromIndex:WSKResumeCancellationPrefix.length])) continue;
+        NSString *const path = [_directory stringByAppendingPathComponent:name];
+        struct stat info;
+        if (lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) {
+            *error = WSKMakePosixError(EIO);
+            return NO;
+        }
+        if ([name isEqualToString:marker]) return YES;
+        ++count;
+        NSTimeInterval const modified = info.st_mtimespec.tv_sec + info.st_mtimespec.tv_nsec / 1e9;
+        if (!oldest || modified < oldestTime) {
+            oldest = path;
+            oldestTime = modified;
+        }
+    }
+    if (count >= WSKResumeCancellationLimit && unlink(oldest.fileSystemRepresentation) != 0) {
+        *error = WSKMakePosixError(errno);
+        return NO;
+    }
+    int const file = open([_directory stringByAppendingPathComponent:marker].fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (file < 0) {
+        *error = WSKMakePosixError(errno);
+        return NO;
+    }
+    return WSKResumeClose(file, error);
+}
+
 - (void)_cleanupLocked {
     NSTimeInterval const now = NSDate.date.timeIntervalSince1970;
     NSMutableArray *const receipts = [NSMutableArray array];
     for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:_directory error:NULL]) {
+        if ([name hasPrefix:WSKResumeCancellationPrefix] && WSKResumeUUID([name substringFromIndex:WSKResumeCancellationPrefix.length])) {
+            NSString *const marker = [_directory stringByAppendingPathComponent:name];
+            struct stat info;
+            if (lstat(marker.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode) && now - (info.st_mtimespec.tv_sec + info.st_mtimespec.tv_nsec / 1e9) >= _expirationInterval) {
+                unlink(marker.fileSystemRepresentation);
+            }
+            continue;
+        }
         if (![WSKResumeUUID(name) isEqualToString:name]) {
             continue;
         }
@@ -854,12 +906,6 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
     if (!WSKResumeDecimal(WSKResumeHeader(request, @"Upload-Length"), &length) || !metadata || WSKResumeHeader(request, @"Upload-Defer-Length") || WSKResumeHeader(request, @"Upload-Concat")) {
         return WSKResumeResponse(400);
     }
-    if (length > WSKResumeFileLimit) {
-        return WSKResumeResponse(413);
-    }
-    if (request.usesChunkedTransferEncoding || (request.contentLength != NSUIntegerMax && request.contentLength != 0)) {
-        return WSKResumeResponse(400);
-    }
     WSKResponse *const rejected = validate(metadata);
     if (rejected) {
         return rejected;
@@ -943,13 +989,6 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
 }
 
 - (WSKResponse *)_patch:(WSKRequest *)request manifest:(NSMutableDictionary *)manifest at:(NSString *)path identifier:(NSString *)identifier validate:(WSKResumableUploadValidationBlock)validate publish:(WSKResumableUploadPublicationBlock)publish {
-    if (![WSKResumeHeader(request, @"Content-Type") isEqualToString:@"application/offset+octet-stream"]) {
-        return WSKResumeResponse(415);
-    }
-    NSString *const encoding = WSKResumeHeader(request, @"Content-Encoding");
-    if (encoding.length && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame) {
-        return WSKResumeResponse(415);
-    }
     unsigned long long requestedOffset = 0;
     if (!WSKResumeDecimal(WSKResumeHeader(request, @"Upload-Offset"), &requestedOffset)) {
         return WSKResumeResponse(400);
@@ -1051,50 +1090,97 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
     return [self _response:204 manifest:manifest identifier:identifier];
 }
 
++ (WSKResponse *)preflightRequest:(WSKRequest *)request {
+    NSString *const method = request.isVirtualHEAD ? @"HEAD" : request.method;
+    BOOL const collection = [request.path isEqualToString:@"/uploads"];
+    if (!collection && (![request.path hasPrefix:@"/uploads/"] || !WSKResumeUUID([request.path substringFromIndex:9]))) {
+        return WSKResumeResponse(404);
+    }
+    NSArray<NSString *> *const methods = collection ? @[@"POST", @"OPTIONS"] : @[@"HEAD", @"PATCH", @"DELETE", @"OPTIONS"];
+    if (![methods containsObject:method]) {
+        WSKResponse *const response = WSKResumeResponse(405);
+        [response setValue:[methods componentsJoinedByString:@", "] forAdditionalHeader:@"Allow"];
+        return response;
+    }
+    if (![method isEqualToString:@"OPTIONS"] && ![WSKResumeHeader(request, @"Tus-Resumable") isEqualToString:@"1.0.0"]) {
+        WSKResponse *const response = WSKResumeResponse(412);
+        [response setValue:@"1.0.0" forAdditionalHeader:@"Tus-Version"];
+        return response;
+    }
+    if ([method isEqualToString:@"POST"]) {
+        unsigned long long length = 0;
+        if (!WSKResumeDecimal(WSKResumeHeader(request, @"Upload-Length"), &length)) {
+            return WSKResumeResponse(400);
+        }
+        if (length > WSKResumeFileLimit || (request.maximumUploadSize && length > request.maximumUploadSize)) {
+            return WSKResumeResponse(413);
+        }
+    }
+    if (![method isEqualToString:@"PATCH"]) {
+        if (request.usesChunkedTransferEncoding || (request.contentLength != NSUIntegerMax && request.contentLength != 0)) {
+            return WSKResumeResponse(400);
+        }
+        return nil;
+    }
+    if (![WSKResumeHeader(request, @"Content-Type") isEqualToString:@"application/offset+octet-stream"]) {
+        return WSKResumeResponse(415);
+    }
+    NSString *const encoding = WSKResumeHeader(request, @"Content-Encoding");
+    if (encoding.length && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame) {
+        return WSKResumeResponse(415);
+    }
+    unsigned long long requestedOffset = 0;
+    if (!WSKResumeDecimal(WSKResumeHeader(request, @"Upload-Offset"), &requestedOffset)) {
+        return WSKResumeResponse(400);
+    }
+    return nil;
+}
+
 - (WSKResponse *)processRequest:(WSKRequest *)request validate:(WSKResumableUploadValidationBlock)validate publish:(WSKResumableUploadPublicationBlock)publish {
+    WSKResponse *const failure = [WSKResumableUploadStore preflightRequest:request];
+    if (failure) return failure;
     NSString *const method = request.isVirtualHEAD ? @"HEAD" : request.method;
     if ([method isEqualToString:@"OPTIONS"]) {
         WSKResponse *const response = WSKResumeResponse(204);
         [response setValue:@"1.0.0" forAdditionalHeader:@"Tus-Version"];
         [response setValue:@"creation,expiration,termination" forAdditionalHeader:@"Tus-Extension"];
-        [response setValue:[@(WSKResumeFileLimit) stringValue] forAdditionalHeader:@"Tus-Max-Size"];
+        NSUInteger const limit = request.maximumUploadSize;
+        [response setValue:[@(limit ? MIN(limit, WSKResumeFileLimit) : WSKResumeFileLimit) stringValue] forAdditionalHeader:@"Tus-Max-Size"];
         return response;
     }
-    if (![WSKResumeHeader(request, @"Tus-Resumable") isEqualToString:@"1.0.0"]) {
-        WSKResponse *const response = WSKResumeResponse(412);
-        [response setValue:@"1.0.0" forAdditionalHeader:@"Tus-Version"];
-        return response;
-    }
-    BOOL const creating = [method isEqualToString:@"POST"] && [request.path isEqualToString:@"/uploads"];
+    BOOL const creating = [method isEqualToString:@"POST"];
     BOOL const deleting = [method isEqualToString:@"DELETE"];
-    NSString *identifier = creating ? WSKResumeUUID(WSKResumeHeader(request, @"Upload-Key")) : nil;
-    if (!creating && [request.path hasPrefix:@"/uploads/"]) {
-        identifier = WSKResumeUUID([request.path substringFromIndex:9]);
-    }
-    if (!identifier) {
-        return WSKResumeResponse(creating ? 400 : 404);
-    }
-    if (!creating && !deleting && ![method isEqualToString:@"HEAD"] && ![method isEqualToString:@"PATCH"]) {
-        return WSKResumeResponse(405);
-    }
+    BOOL const cancelling = deleting && [WSKResumeHeader(request, @"Upload-Cancel") isEqualToString:@"1"];
+    NSString *const identifier = WSKResumeUUID(creating ? WSKResumeHeader(request, @"Upload-Key") : [request.path substringFromIndex:9]);
+    if (!identifier) return WSKResumeResponse(400);
     [self cleanupExpiredUploads];
     NSError *error = nil;
-    int const directoryLock = [self _lockDirectory:(creating || deleting) ? LOCK_EX : LOCK_SH create:creating error:&error];
+    int const directoryLock = [self _lockDirectory:(creating || deleting) ? LOCK_EX : LOCK_SH create:(creating || cancelling) error:&error];
     if (directoryLock < 0) {
         if (error.code == ESTALE) {
             return WSKResumeResponse(409);
         }
-        return !creating && error.code == ENOENT ? WSKResumeResponse(404) : WSKResumeError(error);
+        return !creating && !cancelling && error.code == ENOENT ? WSKResumeResponse(404) : WSKResumeError(error);
     }
     WSKResponse *response = nil;
     if (creating) {
         [self _cleanupLocked];
-        response = [self _create:request identifier:identifier validate:validate publish:publish];
+        NSString *const marker = [_directory stringByAppendingPathComponent:[WSKResumeCancellationPrefix stringByAppendingString:identifier]];
+        struct stat info;
+        if (lstat(marker.fileSystemRepresentation, &info) == 0) {
+            response = WSKResumeResponse(410);
+        } else if (errno != ENOENT) {
+            response = WSKResumeError(WSKMakePosixError(errno));
+        } else {
+            response = [self _create:request identifier:identifier validate:validate publish:publish];
+        }
+    } else if (cancelling && ![self _rememberCancellation:identifier error:&error]) {
+        response = WSKResumeError(error);
     } else {
         NSString *const path = [self _sessionPath:identifier];
         int const sessionLock = [self _lockSession:path error:&error];
         if (sessionLock < 0) {
-            response = error.code == ENOENT ? WSKResumeResponse(404) : WSKResumeError(error);
+            response = error.code == ENOENT ? WSKResumeResponse(cancelling ? 204 : 404) : WSKResumeError(error);
         } else {
             NSMutableDictionary *const manifest = [self _load:path error:&error];
             if (!manifest) {
@@ -1103,13 +1189,21 @@ static BOOL WSKResumeManifestIsInvalid(NSError *error) {
                 response = WSKResumeResponse(410);
             } else if (deleting) {
                 response = [self _removeSession:path manifest:manifest error:&error] ? WSKResumeResponse(204) : WSKResumeError(error);
+            } else if ([method isEqualToString:@"HEAD"] && WSKResumeNumber(manifest, @"length").unsignedLongLongValue == 0 && ![WSKResumeString(manifest, @"state") isEqualToString:@"complete"]) {
+                // A 0/0 offset advertises completion. Inspect an uncertain rename
+                // without changing the journal or publishing on a safe request.
+                NSDictionary *const journal = manifest[@"journal"];
+                if ([self _validJournal:journal] && [self _file:journal[@"finalPath"] matchesJournal:journal length:manifest[@"length"] error:&error]) {
+                    response = [self _response:200 manifest:manifest identifier:identifier];
+                } else {
+                    response = error ? WSKResumeError(error) : WSKResumeResponse(409);
+                }
+            } else if ([method isEqualToString:@"PATCH"] && request.maximumUploadSize && WSKResumeNumber(manifest, @"length").unsignedLongLongValue > request.maximumUploadSize) {
+                response = WSKResumeResponse(413);
             } else if (![self _recover:manifest at:path error:&error]) {
                 response = WSKResumeError(error);
             } else if ([method isEqualToString:@"HEAD"]) {
-                response = [self _completeEmptyUpload:manifest at:path validate:validate publish:publish];
-                if (!response) {
-                    response = [self _response:200 manifest:manifest identifier:identifier];
-                }
+                response = [self _response:200 manifest:manifest identifier:identifier];
             } else {
                 response = [self _patch:request manifest:manifest at:path identifier:identifier validate:validate publish:publish];
             }

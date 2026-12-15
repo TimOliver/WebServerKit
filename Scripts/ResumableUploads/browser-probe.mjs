@@ -566,8 +566,15 @@ try {
   browser = null;
   report.final_idle = await host.idle(baseline);
   report.final_session_files = await filesBelow(path.join(root, 'sessions'));
-  if (!options.baseline) assert.deepEqual(report.final_session_files.filter(name => name !== '.lock'), [],
-    'Browser acknowledgement/cancellation left session files');
+  if (!options.baseline) {
+    // Exactly one creation was ambiguous. Only its zero-byte cancellation
+    // marker may remain, so a delayed POST cannot recreate the session.
+    const lost = report.requests.find(record => record.fault === 'lost-creation-response');
+    const marker = '.cancelled-' + lost.key;
+    assert.deepEqual(report.final_session_files.filter(name => name !== '.lock'), [marker],
+      'Expected only the late-creation marker after browser cleanup');
+    assert.equal((await fs.stat(path.join(root, 'sessions', marker))).size, 0);
+  }
   report.final_share_files = await filesBelow(path.join(root, 'share'));
   assert.equal(report.browser_errors.length, 0, report.browser_errors.join('\n'));
   report.workload_passed = true;

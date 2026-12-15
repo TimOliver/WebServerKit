@@ -427,6 +427,25 @@
     [fm removeItemAtPath:dir error:NULL];
 }
 
+- (void)testEventsRequireExplicitAcceptableEventStreamMediaType {
+    NSString *const dir = MakeTempDirectory();
+    WSKWebUploader *const server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    XCTAssertTrue(([server startWithOptions:@{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES} error:NULL]));
+    @try {
+        for (NSString *const value in @[@"", @"*/*", @"x-text/event-stream", @"text/event-stream-extra", @"text/plain;note=\"a,text/event-stream,b\"", @"text/event-stream; q=0.000, */*", @"text/event-stream; Q=bogus"]) {
+            NSString *const header = value.length ? [NSString stringWithFormat:@"Accept: %@\r\n", value] : @"";
+            NSString *const request = [NSString stringWithFormat:@"GET /events HTTP/1.1\r\nHost: localhost\r\n%@Connection: close\r\n\r\n", header];
+            NSString *const reply = SendRawRequestUntilMarker(server.port, request, @"\r\n\r\n", 3.0);
+            XCTAssertTrue(ReplyHasStatus(reply, 406), @"%@ returned %@", header, reply);
+        }
+        NSString *const valid = SendRawRequestUntilMarker(server.port, @"GET /events HTTP/1.1\r\nHost: localhost\r\nAccept: text/plain, TEXT/Event-Stream ; q=0.2\r\n\r\n", @"retry: 3000\n\n", 5.0);
+        XCTAssertTrue([valid containsString:@"retry: 3000\n\n"], @"%@", valid);
+    } @finally {
+        [server stop];
+        [NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+    }
+}
+
 // The Accept gate alone does not stop a cross-origin fetch(mode:'no-cors'), which may set
 // Accept and needs no preflight — enough to pin every SSE slot without reading a byte. The
 // Sec-Fetch-* labels are set by the browser and cannot be forged by page script.

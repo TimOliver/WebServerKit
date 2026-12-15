@@ -141,7 +141,8 @@ NS_ASSUME_NONNULL_BEGIN
  *  If sessions are on a different volume, publication requires a writable parent
  *  of the share on the destination volume for a private sibling staging directory.
  *
- *  Sessions contain partial files and completion receipts, never open sockets.
+ *  Sessions contain partial files and completion receipts. The directory also
+ *  holds up to 128 empty cancellation markers to reject delayed creation requests.
  *  Reuse this directory and the same share to resume after recreating the server.
  */
 @property (atomic, copy, nullable) NSString *resumableUploadDirectory;
@@ -149,7 +150,8 @@ NS_ASSUME_NONNULL_BEGIN
 /**
  *  Lifetime of a resumable session after its last successful upload progress.
  *  Defaults to 24 hours. Set a finite positive value before starting the server.
- *  Expired sessions are reclaimed on access and periodically while serving.
+ *  Cancellation markers have the same lifetime, starting at cancellation.
+ *  Expired sessions and markers are reclaimed on access and periodically while serving.
  */
 @property (nonatomic) NSTimeInterval resumableUploadTimeout;
 

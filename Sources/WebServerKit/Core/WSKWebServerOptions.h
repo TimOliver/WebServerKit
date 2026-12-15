@@ -84,6 +84,38 @@ extern NSString *const WSKOption_RequestNATPortMapping;
 extern NSString *const WSKOption_BindToLocalhost;
 
 /**
+ *  Restrict both listening sockets to one BSD network interface (NSString,
+ *  e.g. "en0"). The default is all interfaces. Startup fails if the interface
+ *  is unavailable or if localhost binding or NAT port mapping is also requested.
+ *  This restricts incoming connections, not Bonjour service advertisements.
+ */
+extern NSString *const WSKOption_BindToInterface;
+
+/**
+ *  Extra trusted HTTP(S) origins (NSArray of NSString, e.g. @"https://files.local")
+ *  for browser requests and absolute WebDAV destinations behind a proxy. Include
+ *  any non-default port. By default only the HTTP origin in Host is accepted.
+ *  This does not add names to AllowedHostNames or trust forwarded headers.
+ */
+extern NSString *const WSKOption_AllowedOrigins;
+
+/**
+ *  Maximum decoded file bytes per request (summed across all multipart files,
+ *  excluding fields and framing), and maximum declared size of one resumable
+ *  upload (NSNumber, integer bytes). Zero, the default, adds no limit.
+ *  Separate memory and resumable storage limits still apply.
+ */
+extern NSString *const WSKOption_MaxUploadSize;
+
+/**
+ *  Aggregate decoded file bytes staged by concurrent requests on this listener
+ *  (NSNumber, integer bytes). Includes multipart files and individual resumable
+ *  chunks. Reservations last until request release. Published files and stored
+ *  resumable sessions are outside this budget. Zero (default) disables it.
+ */
+extern NSString *const WSKOption_MaxInFlightUploadSize;
+
+/**
  *  Additional host names this server will answer to, beyond the ones it accepts
  *  automatically (NSArray of NSString).
  *
@@ -102,8 +134,7 @@ extern NSString *const WSKOption_BindToLocalhost;
  *  proxy, or via a custom DNS entry. Entries are compared case-insensitively and
  *  may include a port ("files.example:8080"); without one, any port matches.
  *
- *  A request carrying no "Host" header at all is allowed: HTTP/1.0 and many
- *  non-browser clients omit it, and rebinding requires a browser, which never does.
+ *  HTTP/1.1 requires exactly one nonempty Host field. HTTP/1.0 may omit it.
  *
  *  Rejections are logged with the offending name and the full accepted set, so an
  *  unanticipated deployment reports itself rather than failing mysteriously.
@@ -157,8 +188,8 @@ extern NSString *const WSKOption_AuthenticationAccounts;
 extern NSString *const WSKOption_ConnectionClass;
 
 /**
- *  Allow the WSKWebServer to pretend "HEAD" requests are actually "GET" ones
- *  and automatically discard the HTTP body of the response (NSNumber / BOOL).
+ *  Route HEAD requests through GET handlers (NSNumber / BOOL). Regardless
+ *  of this option, the server never sends content in a HEAD response.
  *
  *  The default value is YES.
  */
@@ -219,6 +250,8 @@ extern NSString *const WSKOption_ConnectionIdleTimeout;
  *  This matters most for an interface that fetches many small resources — icons,
  *  thumbnails, stylesheets — where the handshake dominates the transfer.
  *
+ *  This deadline is independent of ConnectionIdleTimeout, including when
+ *  that timeout is disabled. It ends when the next request begins.
  *  Set to 0.0 to serve exactly one request per connection.
  *
  *  Values must be finite and in the range 0...2147483647 seconds. Invalid values
@@ -255,7 +288,9 @@ extern NSString *const WSKOption_AutomaticallySuspendInBackground;
 extern NSString *const WSKAuthenticationMethod_Basic;
 
 /**
- *  HTTP Digest Access Authentication scheme (see https://tools.ietf.org/html/rfc2617).
+ *  Digest authentication with MD5 and qop=auth. Nonces expire after five
+ *  minutes or on listener restart. A 64-count window permits out-of-order
+ *  requests. A repeated legacy credential without qop gets a fresh challenge.
  */
 extern NSString *const WSKAuthenticationMethod_DigestAccess;
 

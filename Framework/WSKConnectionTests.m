@@ -1267,11 +1267,10 @@ static NSArray<NSString *> *GZipVaryTokens(NSString *value) {
     XCTAssertTrue(withBody.count >= 1, @"the request carrying framing is still answered");
     XCTAssertTrue([withBody.firstObject rangeOfString:@"keep-alive" options:NSCaseInsensitiveSearch].location == NSNotFound, @"a request declaring Content-Length must not be reused: %@", withBody.firstObject);
 
-    // "Transfer-Encoding: identity" sets no content type, so -[WSKRequest hasBody] answers NO for
-    // it — keying reuse on that instead of on the raw header names would have made exactly the
-    // shape a TE.CL desync is built from eligible. It must not be.
+    // An obsolete transfer coding cannot delimit a request.
     NSArray<NSString *> *identity = SendRawRequestsOnOneConnection(server.port, @[@"GET /f/a.txt HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\n\r\n", getB]);
-    XCTAssertTrue(identity.count >= 1);
+    XCTAssertEqual(identity.count, (NSUInteger)1);
+    XCTAssertTrue(ReplyHasStatus(identity.firstObject, 400));
     XCTAssertTrue([identity.firstObject rangeOfString:@"keep-alive" options:NSCaseInsensitiveSearch].location == NSNotFound, @"a Transfer-Encoding of any kind must not be reused: %@", identity.firstObject);
 
     // A client that asks to close is obeyed.
@@ -1559,6 +1558,8 @@ static NSArray<NSString *> *GZipVaryTokens(NSString *value) {
         @[@"Accept-Encoding: gzip;q=0, *;q=1\r\n", @NO, @200],
         @[@"Accept-Encoding: gzip\r\n", @YES, @200],
         @[@"Accept-Encoding: GZIP;q=0.5\r\n", @YES, @200],
+        @[@"Accept-Encoding: gzip;q=0.1, identity;q=1\r\n", @NO, @200],
+        @[@"Accept-Encoding: identity;q=0.2, gzip;q=0.7\r\n", @YES, @200],
         @[@"Accept-Encoding: *;q=0.5\r\n", @YES, @200],
         @[@"Accept-Encoding: gzip, identity;q=0\r\n", @YES, @200],
         @[@"Accept-Encoding: *;q=0, identity;q=1\r\n", @NO, @200],
@@ -2437,10 +2438,7 @@ static NSArray<NSString *> *GZipVaryTokens(NSString *value) {
     XCTAssertNil(make(@"chunked, gzip"), @"chunked must be the final coding");
     XCTAssertNil(make(@""));
 
-    // "identity" means no chunked framing; length framing still applies.
-    WSKRequest *identity = make(@"identity");
-    XCTAssertNotNil(identity);
-    XCTAssertFalse(identity.usesChunkedTransferEncoding);
+    XCTAssertNil(make(@"identity"), @"identity is not a valid final transfer coding");
 }
 
 // A WSKMatchBlock builds the request, and the connection only populates its addresses
@@ -2989,6 +2987,144 @@ static NSArray<NSString *> *GZipVaryTokens(NSString *value) {
     close(fd);
     [server stop];
     [[NSFileManager defaultManager] removeItemAtPath:directory error:NULL];
+}
+
+
+- (void)testLogPathEscapesControlsWithoutChangingTheRequest {
+    NSString *const path = @"/a\nb\tc\u2028d";
+    WSKRequest *const request = [[WSKRequest alloc] initWithMethod:@"GET" url:LiteralURL(@"http://localhost/a%0Ab%09c%E2%80%A8d") headers:@{} path:path query:@{}];
+    XCTAssertEqualObjects(request.logPath, @"/a?b?c?d");
+    XCTAssertEqualObjects(request.path, path);
+}
+
+- (void)testBodySuppressionAndSerializerOwnedFraming {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    for (NSString *method in @[@"GET", @"HEAD"]) {
+        [server addDefaultHandlerForMethod:method requestClass:[WSKRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+            WSKResponse *const response = [WSKDataResponse responseWithText:@"hello"];
+            response.statusCode = [request.path substringFromIndex:1].integerValue;
+            [response setValue:@"42" forAdditionalHeader:@"content-LENGTH"];
+            [response setValue:@"chunked" forAdditionalHeader:@"TRANSFER-Encoding"];
+            [response setValue:@"keep-alive" forAdditionalHeader:@"connection"];
+            return response;
+        }];
+    }
+    [server addGETHandlerForPath:@"/static" staticData:UTF8Data(@"hello") contentType:nil cacheAge:0];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_AutomaticallyMapHEADToGET: @NO};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    for (NSString *target in @[@"GET /static", @"GET /200", @"HEAD /200", @"GET /204", @"GET /205", @"GET /304"]) {
+        NSString *const reply = SendRawRequest(server.port, [target stringByAppendingString:@" HTTP/1.1\r\nHost: localhost\r\n\r\n"]);
+        NSDictionary<NSString *, NSString *> *const headers = CacheRevalidationHeaders(reply);
+        BOOL const ordinary = [target hasSuffix:@"200"] || [target hasSuffix:@"static"];
+        XCTAssertTrue(ReplyHasStatus(reply, ordinary ? 200 : target.lastPathComponent.integerValue), @"%@", reply);
+        XCTAssertEqualObjects(headers[@"content-length"], ordinary ? @"5" : ([target hasSuffix:@"205"] ? @"0" : nil));
+        XCTAssertNil(headers[@"transfer-encoding"]);
+        XCTAssertEqualObjects([headers[@"connection"] lowercaseString], @"close");
+        XCTAssertEqualObjects(CacheRevalidationBody(reply), ordinary && [target hasPrefix:@"GET"] ? @"hello" : @"");
+        if ([target hasSuffix:@"static"]) {
+            XCTAssertEqualObjects(headers[@"content-type"], @"application/octet-stream");
+        }
+    }
+    [server stop];
+}
+
+- (void)testCustomReaderLengthMismatchPreventsPipelinedReuse {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    [server addDefaultHandlerForMethod:@"GET" requestClass:[WSKRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+        if ([request.path isEqualToString:@"/next"]) {
+            return [WSKDataResponse responseWithText:@"NEXT"];
+        }
+        __block BOOL sent = NO;
+        WSKResponse *const response = [WSKStreamedResponse responseWithContentType:@"text/plain" streamBlock:^NSData *(NSError **error) {
+            if (sent) {
+                return [NSData data];
+            }
+            sent = YES;
+            return UTF8Data([request.path substringFromIndex:1]);
+        }];
+        response.contentLength = 3;
+        return response;
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionKeepAliveTimeout: @3};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    for (NSString *payload in @[@"a", @"abc", @"abcd"]) {
+        NSString *const reply = SendRawRequest(server.port, [NSString stringWithFormat:@"GET /%@ HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", payload]);
+        XCTAssertTrue(ReplyHasStatus(reply, 200));
+        XCTAssertEqual([reply containsString:@"NEXT"], payload.length == 3, @"%@", reply);
+        XCTAssertFalse([reply containsString:@"abcd"]);
+    }
+    [server stop];
+}
+
+- (void)testChunkExtensionWhitespaceAndObsoleteIdentity {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    [server addDefaultHandlerForMethod:@"POST" requestClass:[WSKDataRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+        return [WSKDataResponse responseWithData:[(WSKDataRequest *)request data] contentType:@"text/plain"];
+    }];
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *const reply = SendRawRequest(server.port, @"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3 \t;flag=yes\r\nabc\r\n0 ;done\r\n\r\n");
+    XCTAssertEqualObjects(CacheRevalidationBody(reply), @"abc");
+    XCTAssertTrue(ReplyHasStatus(SendRawRequest(server.port, @"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc"), 400));
+    [server stop];
+}
+
+- (void)testKeepAliveDeadlineIsIndependentOfTheIdleTimer {
+    for (NSNumber *idle in @[@0, @30]) {
+        WSKWebServer *const server = [[WSKWebServer alloc] init];
+        [server addGETHandlerForPath:@"/" staticData:UTF8Data(@"ok") contentType:nil cacheAge:0];
+        NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES, WSKOption_ConnectionIdleTimeout: idle, WSKOption_ConnectionKeepAliveTimeout: @0.25};
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        int const fd = ConnectToLocalhostPort(server.port);
+        const char *bytes = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        NSTimeInterval const start = NSProcessInfo.processInfo.systemUptime;
+        XCTAssertEqual(send(fd, bytes, strlen(bytes), 0), (ssize_t)strlen(bytes));
+        BOOL eof = NO;
+        NSString *const reply = [[NSString alloc] initWithData:ReadToEOF(fd, &eof) encoding:NSUTF8StringEncoding];
+        NSTimeInterval const duration = NSProcessInfo.processInfo.systemUptime - start;
+        XCTAssertTrue(eof);
+        XCTAssertTrue([reply hasSuffix:@"\r\n\r\nok"]);
+        XCTAssertGreaterThan(duration, 0.15);
+        XCTAssertLessThan(duration, 2.0);
+        close(fd);
+        [server stop];
+    }
+}
+
+- (void)testReadPreconditionsPrecedeRangeAndNeverReevaluateWrites {
+    WSKWebServer *const server = [[WSKWebServer alloc] init];
+    NSString *const root = MakeTempDirectory();
+    NSString *const path = [root stringByAppendingPathComponent:@"file.txt"];
+    XCTAssertTrue([UTF8Data(@"hello") writeToFile:path atomically:YES]);
+    [server addGETHandlerForPath:@"/file" filePath:path isAttachment:NO cacheAge:0 allowRangeRequests:YES];
+    for (NSString *method in @[@"GET", @"PUT"]) {
+        [server addHandlerForMethod:method path:@"/tag" requestClass:[WSKRequest class] processBlock:^WSKResponse *(WSKRequest *request) {
+            WSKResponse *const response = [WSKDataResponse responseWithText:@"hello"];
+            response.eTag = @"\"a,b\"";
+            if ([request.method isEqualToString:@"PUT"]) {
+                response.statusCode = 201;
+                XCTAssertFalse(request.hasByteRange);
+            }
+            return response;
+        }];
+    }
+    NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *(^fetch)(NSString *, NSString *) = ^(NSString *target, NSString *fields) {
+        return SendRawRequest(server.port, [NSString stringWithFormat:@"%@ HTTP/1.1\r\nHost: localhost\r\n%@\r\n\r\n", target, fields]);
+    };
+    NSString *const head = fetch(@"HEAD /file", @"Range: bytes=1-2");
+    XCTAssertTrue(ReplyHasStatus(head, 200));
+    XCTAssertEqualObjects(CacheRevalidationHeaders(head)[@"content-length"], @"5");
+    XCTAssertNil(CacheRevalidationHeaders(head)[@"content-range"]);
+    XCTAssertTrue(ReplyHasStatus(fetch(@"GET /file", @"Range: bytes=5-"), 416));
+    XCTAssertTrue(ReplyHasStatus(fetch(@"GET /file", @"Range: bytes=5-\r\nIf-None-Match: *"), 304));
+    XCTAssertTrue(ReplyHasStatus(fetch(@"GET /file", @"Range: bytes=5-\r\nIf-Match: \"old\""), 412));
+    XCTAssertTrue(ReplyHasStatus(fetch(@"GET /tag", @"If-Match: \"other\", \"a,b\""), 200));
+    XCTAssertTrue(ReplyHasStatus(fetch(@"GET /tag", @"If-None-Match: W/\"a,b\", \"other\""), 304));
+    XCTAssertTrue(ReplyHasStatus(fetch(@"PUT /tag", @"Range: bytes=1-2\r\nIf-None-Match: *"), 201));
+    [server stop];
+    [[NSFileManager defaultManager] removeItemAtPath:root error:NULL];
 }
 
 @end

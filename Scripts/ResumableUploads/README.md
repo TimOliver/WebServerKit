@@ -26,8 +26,19 @@ The default lifetime is 24 hours since successful progress. Set
 Expired files in the current store are cleaned on session access and every 30 seconds
 while the uploader is running. Startup also checks an existing store, including a downloads-only run.
 No cleanup can execute while the host app is suspended or terminated; it runs when
-the app is executing again. Cancellation deletes the partial session; failed
-cancellation leaves a bounded cleanup record for the next page visit.
+the app is executing again.
+
+Cancellation sends DELETE directly, even if the original POST has no reply yet.
+A late POST may already have published an empty file before DELETE reaches the
+server. Cancellation never removes a published file. When DELETE arrives first,
+the server retains an empty marker for the UUID and refuses delayed creation
+requests for that key. The 128 most recent markers expire with the configured
+session lifetime. They survive an ordinary restart in the same session directory.
+
+The browser saves up to 128 failed cleanup requests separately from its 32 active
+upload records and retries them on the next online event, page restore or reload.
+Only one background cleanup runs at a time. These records can only send DELETE.
+Server expiry reclaims older sessions if the browser loses its local record.
 
 ## Publication and bounds
 
@@ -81,10 +92,11 @@ inability to inspect a file is not treated as evidence that publication failed.
 After storage becomes accessible, HEAD can report the original saved offset or
 confirm that publication already completed.
 
-An interrupted empty-file creation also retries publication when the original
-session is recovered. POST or HEAD reports offset 0/length 0 only after the empty
-file has actually been published. Current destination policy still applies, and
-an existing completed receipt does not publish a second copy.
+HEAD can confirm a published empty file by its receipt or by the journaled
+file identity. If publication is still pending, HEAD returns 409 without an
+offset and leaves the journal intact. Retry the original POST or send a valid
+zero-byte PATCH to finish publication under the current destination policy.
+Offset 0 with length 0 always means the empty file was published.
 
 Once the store has opened and checked a fully received PATCH body, it removes the
 request temporary filename while keeping its read descriptor. Process exit during
@@ -120,7 +132,8 @@ requiring disk-image support; the ordinary test gate does not mount a volume.
 The protocol does not promise durability across power loss or storage failure.
 
 Limits are 8 GiB per file, 32 unfinished sessions and 32 GiB of their declared
-lengths per store. The store retains 128 completion receipts, with a bounded
+lengths per store. A lower `WSKOption_MaxUploadSize` also caps the declared
+file length and is reflected in `Tus-Max-Size`. The store retains 128 completion receipts, with a bounded
 transient allowance for concurrent completions awaiting exclusive cleanup. The
 oldest completed receipts can be evicted. Final publication also needs space for its staging copy.
 Session storage retains no descriptors or locks between operations. Existing
@@ -139,7 +152,7 @@ idempotency key. Clients must limit each PATCH to 1 MiB.
 | `POST /uploads` | No body. `Tus-Resumable: 1.0.0`, `Upload-Key` UUID, decimal `Upload-Length`, and `Upload-Metadata`. Returns 201 and relative `Location`. |
 | `HEAD /uploads/<key>` | Returns 200, `Upload-Offset`, `Upload-Length`, `Upload-Expires`, and `Cache-Control: no-store`. |
 | `PATCH /uploads/<key>` | `Content-Type: application/offset+octet-stream`, decimal `Upload-Offset`, and up to 1 MiB of bytes. Returns 204 and the new offset. |
-| `DELETE /uploads/<key>` | Deletes the session/receipt, never the published file; returns 204. |
+| `DELETE /uploads/<key>` | Returns 204 after deleting the session or receipt. Preserves the published file. Include `Upload-Cancel: 1` when a POST could still arrive. This also returns 204 for a missing key and blocks subsequent POSTs with 410 while the cancellation marker exists. |
 
 All session requests carry `Tus-Resumable: 1.0.0`. Metadata fields are `filename`,
 `path` (share-relative folder), and `sha256` (64 lowercase hexadecimal characters).

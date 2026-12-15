@@ -34,6 +34,7 @@
 @implementation WSKFileRequest {
     int _file;
     BOOL _ownsTemporaryFile;
+    NSUInteger _writtenBytes;
 }
 
 - (instancetype)initWithMethod:(NSString *)method url:(NSURL *)url headers:(NSDictionary<NSString *, NSString *> *)headers path:(NSString *)path query:(NSDictionary<NSString *, NSString *> *)query {
@@ -49,6 +50,10 @@
     if (_ownsTemporaryFile) {
         unlink([_temporaryPath fileSystemRepresentation]);
     }
+}
+
+- (NSUInteger)maximumBodyLength {
+    return self.maximumUploadSize;
 }
 
 - (BOOL)open:(NSError **)error {
@@ -71,6 +76,18 @@
 }
 
 - (BOOL)writeData:(NSData *)data error:(NSError **)error {
+    // Count decoded bytes here too. Chunked bodies have no size hint and a
+    // compressed Content-Length does not describe what lands on disk.
+    NSUInteger const limit = self.maximumUploadSize;
+
+    if ((limit && ((_writtenBytes > limit) || (data.length > limit - _writtenBytes))) || ![self reserveUploadBytes:data.length]) {
+        if (error) {
+            *error = [NSError errorWithDomain:kWSKErrorDomain code:kWSKRequestBodyError_TooLarge userInfo:@{NSLocalizedDescriptionKey: @"File exceeds the upload size limit"}];
+        }
+
+        return NO;
+    }
+
     const uint8_t *bytes = data.bytes;
     size_t remaining = data.length;
 
@@ -103,6 +120,7 @@
             return NO;
         }
 
+        _writtenBytes += (NSUInteger)result;
         bytes += result;
         remaining -= (size_t)result;
     }

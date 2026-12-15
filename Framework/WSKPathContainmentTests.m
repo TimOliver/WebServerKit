@@ -712,6 +712,38 @@
 // name containing a separator or ".." escaped the served root, since -attributesOfItemAtPath:
 // follows intermediate components and WSKFileResponse's O_NOFOLLOW guards only the final one.
 // Host-app configuration rather than client input, but the header states the guarantee flatly.
+- (void)testIndexAndDirectFileShareVisibilityRangeAndCachePolicy {
+    NSString *const root = MakeTempDirectory();
+    NSFileManager *const fm = [NSFileManager defaultManager];
+    XCTAssertTrue([fm createDirectoryAtPath:[root stringByAppendingPathComponent:@".private"] withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([UTF8Data(@"SECRET") writeToFile:[root stringByAppendingPathComponent:@".private/body"] atomically:YES]);
+    XCTAssertTrue([UTF8Data(@"PUBLIC") writeToFile:[root stringByAppendingPathComponent:@"page"] atomically:YES]);
+    XCTAssertTrue([fm createSymbolicLinkAtPath:[root stringByAppendingPathComponent:@"alias"] withDestinationPath:@".private/body" error:NULL]);
+    XCTAssertTrue([fm createSymbolicLinkAtPath:[root stringByAppendingPathComponent:@".alias"] withDestinationPath:@"page" error:NULL]);
+    for (NSString *indexName in @[@"alias", @".alias", @"page"]) {
+        for (NSNumber *allowHidden in @[@NO, @YES]) {
+            WSKWebServer *const server = [[WSKWebServer alloc] init];
+            [server addGETHandlerForBasePath:@"/" directoryPath:root indexFilename:indexName cacheAge:42 allowRangeRequests:YES allowHiddenItems:allowHidden.boolValue];
+            NSDictionary *const options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+            XCTAssertTrue([server startWithOptions:options error:NULL]);
+            for (NSString *file in @[@"", indexName]) {
+                NSString *const reply = SendRawRequest(server.port, [NSString stringWithFormat:@"GET /%@ HTTP/1.1\r\nHost: localhost\r\nRange: bytes=1-3\r\n\r\n", file]);
+                if (allowHidden.boolValue || [indexName isEqualToString:@"page"]) {
+                    XCTAssertTrue(ReplyHasStatus(reply, 206), @"%@", reply);
+                    XCTAssertTrue([reply hasSuffix:[indexName isEqualToString:@"alias"] ? @"ECR" : @"UBL"]);
+                    XCTAssertTrue([reply containsString:@"max-age=42, public"]);
+                } else {
+                    XCTAssertTrue(ReplyHasStatus(reply, file.length ? 404 : 200)); // Directory listing fallback.
+                    XCTAssertFalse([reply containsString:@"SECRET"]);
+                    XCTAssertFalse([reply hasSuffix:@"PUBLIC"]);
+                }
+            }
+            [server stop];
+        }
+    }
+    [fm removeItemAtPath:root error:NULL];
+}
+
 - (void)testIndexFilenameCannotEscapeTheServedDirectory {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *root = MakeTempDirectory();

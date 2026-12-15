@@ -187,7 +187,8 @@ typedef void (^WSKBuiltInLoggerBlock)(int level, NSString *_Nonnull message) NS_
 - (BOOL)startWithOptions:(nullable NSDictionary<NSString *, id> *)options error:(NSError **_Nullable)error;
 
 /**
- *  Stops the server and prevents it to accepts new HTTP requests.
+ *  Stops listening and closes connections waiting for a first or subsequent
+ *  request. Unprocessed pipelined requests are discarded, even across restart.
  *
  *  @warning Stopping the server does not abort WSKConnection instances
  *  currently handling already received HTTP requests. These connections will
@@ -321,7 +322,8 @@ typedef void (^WSKBuiltInLoggerBlock)(int level, NSString *_Nonnull message) NS_
 
 /**
  *  Adds a handler to the server to respond to incoming "GET" HTTP requests
- *  with a specific case-insensitive path with in-memory data.
+ *  with a specific case-insensitive path with in-memory data. A nil content
+ *  type defaults to application/octet-stream.
  */
 - (void)addGETHandlerForPath:(NSString *)path staticData:(NSData *)staticData contentType:(nullable NSString *)contentType cacheAge:(NSUInteger)cacheAge;
 

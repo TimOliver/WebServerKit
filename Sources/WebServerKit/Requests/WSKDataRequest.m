@@ -41,6 +41,10 @@
     WSKMemoryReservation *_reservation;
 }
 
+- (NSUInteger)maximumBodyLength {
+    return WSKMaxInMemoryBodyLength();
+}
+
 - (BOOL)open:(NSError **)error {
     _reservation = [[WSKMemoryReservation alloc] init];
 

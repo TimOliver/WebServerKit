@@ -34,7 +34,7 @@
 #define kMultiPartBufferSize (256 * 1024)
 
 // A part whose Content-Type is "multipart/mixed" spawns a nested sub-parser that is
-// fed synchronously (appendBytes: -> _parseData -> sub-parser appendBytes: -> ...),
+// fed synchronously (appendBytes: -> _parseDataAtEnd: -> sub-parser appendBytes: -> ...),
 // so the parse recursion depth equals the client-chosen nesting depth. Cap it: a
 // crafted body of thousands of nested multipart/mixed parts (each only tens of bytes,
 // so they fit well within the in-memory buffer cap) would otherwise overflow the
@@ -48,7 +48,7 @@
 // a handful.
 #define kMultiPartMaxParts 1024
 
-// Upper bound on a single part's header block. See -_parseData: the strings parsed out of
+// Upper bound on a single part's header block. The strings parsed out of
 // these headers are retained per part, so they need bounding just as the content does.
 #define kMultiPartMaxHeadersLength (8 * 1024)
 
@@ -57,6 +57,9 @@
 // parent, so a per-parser counter would let nesting multiply the real ceiling.
 @interface WSKMIMEStreamBudget : NSObject {
   @public
+    __weak WSKRequest *request;  // Owns the shared in-flight upload reservation
+    NSUInteger maximumUploadSize;
+    NSUInteger fileBytes;      // Total bytes staged across all file parts
     NSUInteger argumentBytes;  // Total bytes retained by argument parts so far
     NSUInteger partCount;      // Total completed parts (arguments and files) so far
 }
@@ -74,20 +77,19 @@ typedef enum {
 } ParserState;
 
 @interface WSKMIMEStreamParser : NSObject
-// Why the last -appendBytes:length: or -close returned NO.
+// Why the last -appendBytes:length: or -finish returned NO.
 //
-// The parser fails for seven unrelated reasons; reporting them all as a bare NO leaves the
-// request guessing — and guessing "the client's data is malformed" turns a full temp
-// directory or a momentarily exhausted budget into 400, telling a client never to try again.
+// A full temporary directory or an exhausted memory budget needs a different
+// status from malformed input.
 @property (nonatomic, readonly) WSKRequestBodyErrorCode failureCode;
 @property (nonatomic, readonly, nullable) NSError *failureError;  // Set instead when an errno is the truth (a full disk)
 // The feed interface: the request and enclosing parsers push body bytes through here.
 - (BOOL)appendBytes:(const void *)bytes length:(NSUInteger)length;
+- (BOOL)finish;
 @end
 
 static NSData *_newlineData = nil;
 static NSData *_newlinesData = nil;
-static NSData *_dashNewlineData = nil;
 
 @implementation WSKMultiPart
 
@@ -162,6 +164,7 @@ static NSData *_dashNewlineData = nil;
     // bytes that could still begin the token being looked for need re-examining. Reset to zero
     // whenever bytes are dropped from the front of the buffer.
     NSUInteger _scanOffset;
+    NSUInteger _paddingLength;  // Already checked on an incomplete delimiter line
     NSMutableArray<WSKMultiPartArgument *> *_arguments;
     NSMutableArray<WSKMultiPartFile *> *_files;
 
@@ -201,11 +204,6 @@ static NSData *_dashNewlineData = nil;
         _newlinesData = [[NSData alloc] initWithBytes:"\r\n\r\n" length:4];
         WSK_DCHECK(_newlinesData);
     }
-
-    if (_dashNewlineData == nil) {
-        _dashNewlineData = [[NSData alloc] initWithBytes:"--\r\n" length:4];
-        WSK_DCHECK(_dashNewlineData);
-    }
 }
 
 - (instancetype)initWithBoundary:(NSString *_Nonnull)boundary defaultControlName:(NSString *_Nullable)name arguments:(NSMutableArray<WSKMultiPartArgument *> *_Nonnull)arguments files:(NSMutableArray<WSKMultiPartFile *> *_Nonnull)files depth:(NSUInteger)depth budget:(WSKMIMEStreamBudget *_Nonnull)budget {
@@ -219,9 +217,12 @@ static NSData *_dashNewlineData = nil;
 
     _tmpFile = -1;  // fd 0 is legal, so -1 (not 0) is the "no temporary file" sentinel
 
-    NSData *const data = boundary.length ? [[NSString stringWithFormat:@"--%@", boundary] dataUsingEncoding:NSASCIIStringEncoding] : nil;
+    // Keep the delimiter search bounded (RFC 2046 §5.1.1). Including the
+    // leading CRLF makes a token embedded in a line ordinary payload.
+    BOOL const valid = boundary.length && (boundary.length <= 70) && ([boundary rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location == NSNotFound);
+    NSData *const data = valid ? [[NSString stringWithFormat:@"\r\n--%@", boundary] dataUsingEncoding:NSASCIIStringEncoding] : nil;
 
-    if (data == nil) {
+    if (!data) {
         // A missing or non-ASCII "boundary" parameter is ordinary malformed client input
         // (the caller passes the value straight from the Content-Type header), so reject
         // it rather than abort in debug.
@@ -242,6 +243,7 @@ static NSData *_dashNewlineData = nil;
     _arguments = arguments;
     _files = files;
     _data = [[NSMutableData alloc] initWithCapacity:kMultiPartBufferSize];
+    [_data appendData:_newlineData];  // The first delimiter can also start at byte zero.
     _state = kParserState_Start;
     _depth = depth;
     _budget = budget;
@@ -257,10 +259,157 @@ static NSData *_dashNewlineData = nil;
     }
 }
 
-// http://www.w3.org/TR/html401/interact/forms.html#h-17.13.4.2
-- (BOOL)_parseData {
-    BOOL success = YES;
+// _scanOffset is the first byte that might still start a delimiter. Bytes
+// before it can be streamed now, even if a candidate straddles two writes.
+// A closing "--" at the end of a write is ambiguous until EOF or CRLF.
+- (NSRange)_nextBoundaryAtEnd:(BOOL)atEnd closing:(BOOL *)closing {
+    const uint8_t *const bytes = _data.bytes;
+    NSUInteger const length = _data.length;
 
+    while (1) {
+        NSRange const range = [_data rangeOfData:_boundary options:0 range:NSMakeRange(_scanOffset, length - _scanOffset)];
+
+        if (range.location == NSNotFound) {
+            _scanOffset = MAX(_scanOffset, length - MIN(length, _boundary.length - 1));
+            break;
+        }
+
+        _scanOffset = range.location;
+        NSUInteger cursor = NSMaxRange(range);
+
+        if ((cursor == length) || ((bytes[cursor] == '-') && (length - cursor == 1))) {
+            break;
+        }
+
+        *closing = (bytes[cursor] == '-') && (bytes[cursor + 1] == '-');
+
+        if (*closing) {
+            cursor += 2;
+        }
+
+        // Transport padding can span writes. Resume after the bytes already
+        // checked so even a long run of spaces is scanned once.
+        NSUInteger const paddingStart = cursor;
+        cursor += _paddingLength;
+
+        while ((cursor < length) && ((bytes[cursor] == ' ') || (bytes[cursor] == '\t'))) {
+            cursor++;
+        }
+
+        if ((cursor == length) || ((bytes[cursor] == '\r') && (length - cursor == 1))) {
+            if (atEnd && *closing && (cursor == length)) {
+                return NSMakeRange(range.location, cursor - range.location);
+            }
+
+            _paddingLength = cursor - paddingStart;
+            break;
+        }
+
+        _paddingLength = 0;
+
+        if ((bytes[cursor] == '\r') && (bytes[cursor + 1] == '\n')) {
+            return NSMakeRange(range.location, cursor + 2 - range.location);
+        }
+
+        // There is no other CRLF inside the token. Its invalid suffix
+        // belongs to the body and may itself start the next delimiter.
+        _scanOffset = NSMaxRange(range);
+    }
+
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (BOOL)_writeFileBytes:(const void *)bytes length:(NSUInteger)length {
+    // Charge both streamed chunks and the final bytes of every file to
+    // the same request, including files inside multipart/mixed parts.
+    if ((_budget->maximumUploadSize && (length > _budget->maximumUploadSize - _budget->fileBytes)) || ![_budget->request reserveUploadBytes:length]) {
+        _failureCode = kWSKRequestBodyError_TooLarge;
+        return NO;
+    }
+
+    const uint8_t *cursor = bytes;
+
+    while (length) {
+        ssize_t const result = write(_tmpFile, cursor, length);
+
+        if (result <= 0) {
+            int const writeErrno = (result < 0) ? errno : EIO;
+
+            if (writeErrno == EINTR) {
+                continue;
+            }
+
+            WSK_LOG_ERROR(@"Failed writing part of 'multipart/form-data' to disk: %s (%i)", strerror(writeErrno), writeErrno);
+            _failureError = WSKMakePosixError(writeErrno);
+            return NO;
+        }
+
+        _budget->fileBytes += (NSUInteger)result;
+        cursor += result;
+        length -= (NSUInteger)result;
+    }
+
+    return YES;
+}
+
+- (BOOL)_finishPartWithLength:(NSUInteger)dataLength {
+    if (!_controlName) {
+        return NO;
+    }
+
+    if (_subParser) {
+        if (![_subParser appendBytes:_data.bytes length:dataLength] || ![_subParser finish]) {
+            return NO;  // Keep the child alive to propagate its failure code or errno.
+        }
+
+        _subParser = nil;
+        return YES;
+    }
+
+    if (_tmpPath) {
+        if (![self _writeFileBytes:_data.bytes length:dataLength]) {
+            return NO;  // -dealloc closes and unlinks the incomplete file.
+        }
+
+        int const file = _tmpFile;
+        _tmpFile = -1;
+
+        if (close(file) != 0) {
+            _failureError = WSKMakePosixError(errno);
+            unlink([_tmpPath fileSystemRepresentation]);
+            return NO;
+        }
+
+        [_files addObject:[[WSKMultiPartFile alloc] initWithControlName:_controlName contentType:_contentType fileName:_fileName temporaryPath:_tmpPath]];
+        _tmpPath = nil;
+    } else {
+        if (_budget->argumentBytes + dataLength > WSKMaxInMemoryBodyLength()) {
+            WSK_LOG_ERROR(@"Multipart form arguments retained in memory exceed the %lu byte limit", (unsigned long)WSKMaxInMemoryBodyLength());
+            _failureCode = kWSKRequestBodyError_TooLarge;
+            return NO;
+        }
+
+        // Both the working buffer and copied field exist during the copy.
+        // The field keeps its reservation after parser teardown.
+        WSKMemoryReservation *const reservation = [[WSKMemoryReservation alloc] init];
+
+        if (![reservation reserveBytes:dataLength]) {
+            WSK_LOG_ERROR(@"Refusing multipart argument: the server is already holding its %lu byte in-memory limit across all connections", (unsigned long)kWSKMaxTotalInMemoryLength);
+            _failureCode = kWSKRequestBodyError_ServerAtCapacity;
+            return NO;
+        }
+
+        _budget->argumentBytes += dataLength;
+        NSData *const data = [_data subdataWithRange:NSMakeRange(0, dataLength)];
+        [_arguments addObject:[[WSKMultiPartArgument alloc] initWithControlName:_controlName contentType:_contentType data:data reservation:reservation]];
+    }
+
+    _budget->partCount++;
+    return YES;
+}
+
+// http://www.w3.org/TR/html401/interact/forms.html#h-17.13.4.2
+- (BOOL)_parseDataAtEnd:(BOOL)atEnd {
     // Iterate over the parts rather than recursing once per part: a body made of
     // many tiny parts delivered in a single read would otherwise recurse thousands
     // of frames deep and overflow the worker-thread stack.
@@ -338,7 +487,7 @@ static NSData *_dashNewlineData = nil;
                             // depth cap, or a missing/invalid child boundary), not an
                             // unreachable state — so fail the parse rather than WSK_DNOT_REACHED
                             // (which aborts in debug builds).
-                            success = NO;
+                            return NO;
                         }
                     } else if (_fileName) {
                         NSString *const path = WSKOwnedTemporaryPath(NSTemporaryDirectory(), @"body");
@@ -355,24 +504,23 @@ static NSData *_dashNewlineData = nil;
                             // volume reach WSKServerErrorStatusCodeForError's 507 rather than being
                             // reported as malformed input the client must never send again.
                             _failureError = WSKMakePosixError(openErrno);
-                            success = NO;
+                            return NO;
                         }
                     }
                 } else {
                     // A part with no usable Content-Disposition "name" parameter — malformed
                     // client input, so fail the parse rather than abort in debug.
                     WSK_LOG_ERROR(@"Missing control name in part of 'multipart/form-data'");
-                    success = NO;
+                    return NO;
                 }
 
                 [_data replaceBytesInRange:NSMakeRange(0, range.location + range.length) withBytes:NULL length:0];
                 _scanOffset = 0;
                 _state = kParserState_Content;
             } else {
-                // The block has not ended yet. The cap is judged on the bytes buffered, not only
-                // once the blank line arrives: a block that never ends otherwise grew to the
-                // working buffer's 16 MB cap, rescanned in full on every append.
-                if (_data.length > kMultiPartMaxHeadersLength) {
+                // Apply the cap even without a blank line. The last three
+                // bytes might still belong to a split CRLFCRLF terminator.
+                if (_data.length > kMultiPartMaxHeadersLength + _newlinesData.length - 1) {
                     WSK_LOG_ERROR(@"Headers of a part of 'multipart/form-data' exceed the %i byte limit", (int)kMultiPartMaxHeadersLength);
                     _failureCode = kWSKRequestBodyError_TooLarge;
                     return NO;
@@ -383,191 +531,62 @@ static NSData *_dashNewlineData = nil;
         }
 
         if ((_state == kParserState_Start) || (_state == kParserState_Content)) {
-            NSRange const range = [_data rangeOfData:_boundary options:0 range:NSMakeRange(_scanOffset, _data.length - _scanOffset)];
+            BOOL closing = NO;
+            NSRange const range = [self _nextBoundaryAtEnd:atEnd closing:&closing];
 
             if (range.location != NSNotFound) {
-                NSRange const subRange = NSMakeRange(range.location + range.length, _data.length - range.location - range.length);
-                NSRange const subRange1 = [_data rangeOfData:_newlineData options:NSDataSearchAnchored range:subRange];
-                NSRange const subRange2 = [_data rangeOfData:_dashNewlineData options:NSDataSearchAnchored range:subRange];
-
-                if ((subRange1.location != NSNotFound) || (subRange2.location != NSNotFound)) {
-                    if (_state == kParserState_Content) {
-                        const void *dataBytes = _data.bytes;
-                        // range.location is the offset of the boundary delimiter; the part's
-                        // content (including its trailing CRLF) is everything before it. Guard
-                        // the "- 2" that strips that CRLF, so a delimiter at offset 0/1 (a part
-                        // with no content, e.g. a closing "--boundary--" placed with no leading
-                        // CRLF) cannot underflow NSUInteger into a ~18-exabyte length and crash.
-                        NSUInteger const contentLength = range.location;
-                        NSUInteger const dataLength = (contentLength >= 2) ? (contentLength - 2) : 0;
-
-                        if (_controlName == nil) {
-                            // The Headers state refuses a nameless part before the Content state is
-                            // ever entered, so this cannot fire today — but that invariant lives a
-                            // whole state-machine iteration away (the analyzer flags the argument
-                            // constructor below without it), the constructors' nonnull contracts
-                            // depend on it, and every byte here is remote input: log-and-fail,
-                            // never assert.
-                            WSK_LOG_ERROR(@"Multipart part reached the content state without a control name");
-                            success = NO;
-                        } else if (_subParser) {
-                            if (![_subParser appendBytes:dataBytes length:contentLength] || ![_subParser isAtEnd]) {
-                                // Reachable on malicious/malformed nested content — the sub-parser
-                                // rejected it (depth cap or in-memory buffer cap) or the nested
-                                // part never closed. Fail the parse rather than abort in debug.
-                                success = NO;
-                            }
-
-                            _subParser = nil;
-                        } else if (_budget->partCount >= kMultiPartMaxParts) {
-                            WSK_LOG_ERROR(@"'multipart/form-data' body exceeds the %i part limit", (int)kMultiPartMaxParts);
-                            _failureCode = kWSKRequestBodyError_TooLarge;
-                            success = NO;
-
-                            if (_tmpPath) {  // Drop the part already staged on disk rather than orphaning it
-                                close(_tmpFile);
-                                _tmpFile = -1;
-                                unlink([_tmpPath fileSystemRepresentation]);
-                                _tmpPath = nil;
-                            }
-                        } else if (_tmpPath) {
-                            ssize_t const result = write(_tmpFile, dataBytes, dataLength);
-                            // errno is only defined after a FAILING call, and a SHORT write is not a
-                            // failing call — it sets nothing. Capture each call's errno at the call,
-                            // or the read in the failure branch below picks up whatever stale value
-                            // the last unrelated syscall left there (and close() clobbers write()'s).
-                            int const writeErrno = (result < 0) ? errno : 0;
-                            int const closeResult = close(_tmpFile);  // Always close (no short-circuit) so the fd never leaks on a write failure.
-                            int const closeErrno = (closeResult != 0) ? errno : 0;
-                            _tmpFile = -1;
-
-                            if ((result == (ssize_t)dataLength) && (closeResult == 0)) {
-                                _budget->partCount += 1;
-                                WSKMultiPartFile *const file = [[WSKMultiPartFile alloc] initWithControlName:_controlName contentType:_contentType fileName:_fileName temporaryPath:_tmpPath];
-                                [_files addObject:file];
-                            } else {
-                                // A short write means the temporary directory filled up — an ordinary
-                                // environment condition, not an unreachable state, so fail the parse
-                                // rather than abort in debug. It also sets no errno, hence the
-                                // ENOSPC default — which is what a short write means here anyway.
-                                WSK_LOG_ERROR(@"Failed writing part of 'multipart/form-data' to disk");
-                                int const failureErrno = writeErrno ? writeErrno : (closeErrno ? closeErrno : ENOSPC);
-                                _failureError = WSKMakePosixError(failureErrno);
-                                success = NO;
-                                unlink([_tmpPath fileSystemRepresentation]);  // Remove the orphaned temp file; -dealloc can't (we clear _tmpPath below).
-                            }
-
-                            _tmpPath = nil;
-                        } else if (_budget->argumentBytes + dataLength > WSKMaxInMemoryBodyLength()) {
-                            // Every argument part stays in memory for the life of the request, so the
-                            // working-buffer cap in -appendBytes: does not bound them: a body of many
-                            // individually-legal parts would otherwise grow without limit. File parts
-                            // are drained to disk and so are governed by the part count instead.
-                            WSK_LOG_ERROR(@"Multipart form arguments retained in memory exceed the %lu byte limit", (unsigned long)WSKMaxInMemoryBodyLength());
-                            _failureCode = kWSKRequestBodyError_TooLarge;
-                            success = NO;
-                        } else {
-                            // Reserve before copying. Both the parser buffer and the completed
-                            // field exist during the copy, so both must remain charged. The field
-                            // takes ownership of this reservation; parser teardown must not return
-                            // bytes that a completed or partially parsed request still retains.
-                            WSKMemoryReservation *const reservation = [[WSKMemoryReservation alloc] init];
-
-                            if (![reservation reserveBytes:dataLength]) {
-                                WSK_LOG_ERROR(@"Refusing multipart argument: the server is already holding its %lu byte in-memory limit across all connections", (unsigned long)kWSKMaxTotalInMemoryLength);
-                                _failureCode = kWSKRequestBodyError_ServerAtCapacity;
-                                success = NO;
-                            } else {
-                                _budget->partCount += 1;
-                                _budget->argumentBytes += dataLength;
-                                // -subdataWithRange: rather than -initWithBytes:length: over the raw
-                                // pointer: same copy of the same bytes, but bounds-checked, and with no
-                                // pointer for an empty argument value (an ordinary blank form field) to
-                                // turn into the recurring nil-into-Foundation class — .bytes is nullable
-                                // and -initWithBytes: declares its pointer non-null, which is what the
-                                // analyzer's nullability checker flagged.
-                                NSData *const data = [_data subdataWithRange:NSMakeRange(0, dataLength)];
-                                WSKMultiPartArgument *const argument = [[WSKMultiPartArgument alloc] initWithControlName:_controlName contentType:_contentType data:data reservation:reservation];
-                                [_arguments addObject:argument];
-                            }
-                        }
-                    }
-
-                    if (subRange1.location != NSNotFound) {
-                        [_data replaceBytesInRange:NSMakeRange(0, subRange1.location + subRange1.length) withBytes:NULL length:0];
-                        _scanOffset = 0;
-                        _state = kParserState_Headers;
-                        continue;  // Parse the next part on the next loop iteration (was a recursive -_parseData call).
-                    } else {
-                        _state = kParserState_End;
-                    }
-                } else {
-                    // The token is here but what follows it has not arrived yet, or is not a
-                    // delimiter (a stalled stream, which the buffer cap refuses in time). Either
-                    // way the next pass need only look from the token again, not from the front.
-                    _scanOffset = range.location;
+                if ((_state == kParserState_Content) && ![self _finishPartWithLength:range.location]) {
+                    return NO;
                 }
-            } else {
-                // No delimiter in the buffer. Hand on or throw away what can be, keeping only the
-                // margin in which a delimiter could still straddle the next append; what must stay
-                // (an argument value, held until its delimiter arrives) is not rescanned.
-                NSUInteger const margin = 2 * _boundary.length;
 
-                if (_data.length > margin) {
-                    NSUInteger const length = _data.length - margin;
-
-                    if (_subParser) {
-                        if ([_subParser appendBytes:_data.bytes length:length]) {
-                            [_data replaceBytesInRange:NSMakeRange(0, length) withBytes:NULL length:0];
-                            _scanOffset = 0;
-                        } else {
-                            // The sub-parser rejected the streamed nested content (depth or
-                            // buffer cap) — expected on malicious input, so fail without abort.
-                            success = NO;
-                        }
-                    } else if (_tmpPath) {
-                        ssize_t const result = write(_tmpFile, _data.bytes, length);
-
-                        if (result == (ssize_t)length) {
-                            [_data replaceBytesInRange:NSMakeRange(0, length) withBytes:NULL length:0];
-                            _scanOffset = 0;
-                        } else {
-                            int const writeErrno = errno;  // Preserve the syscall error before logging.
-                            // As above: a short write means the temporary directory filled up.
-                            WSK_LOG_ERROR(@"Failed streaming part of 'multipart/form-data' to disk: %s (%i)", strerror(writeErrno), writeErrno);
-                            _failureError = WSKMakePosixError(writeErrno);
-                            success = NO;
-                        }
-                    } else if (_state == kParserState_Start) {
-                        // A preamble, which RFC 2046 §5.1.1 says to ignore. Discard it as it
-                        // streams: kept, it reached the in-memory cap and failed the request,
-                        // and cost quadratic time getting there.
-                        [_data replaceBytesInRange:NSMakeRange(0, length) withBytes:NULL length:0];
-                        _scanOffset = 0;
-                    } else {
-                        _scanOffset = length;  // An argument value stays: only the margin can still begin a delimiter
-                    }
+                if (closing) {
+                    _state = kParserState_End;
+                    _data.length = 0;  // Discard any epilogue.
+                    return YES;
                 }
+
+                // A non-closing delimiter promises another part. Refuse it
+                // before opening or streaming a file that cannot be accepted.
+                if (_budget->partCount >= kMultiPartMaxParts) {
+                    WSK_LOG_ERROR(@"'multipart/form-data' body exceeds the %i part limit", (int)kMultiPartMaxParts);
+                    _failureCode = kWSKRequestBodyError_TooLarge;
+                    return NO;
+                }
+
+                [_data replaceBytesInRange:NSMakeRange(0, NSMaxRange(range)) withBytes:NULL length:0];
+                _scanOffset = 0;
+                _state = kParserState_Headers;
+                continue;
+            }
+
+            // Only a field must stay in memory. Drain confirmed bytes of
+            // file parts, nested bodies and the ignored preamble.
+            if (_scanOffset && (_subParser || _tmpPath || (_state == kParserState_Start))) {
+                if (_subParser && ![_subParser appendBytes:_data.bytes length:_scanOffset]) {
+                    return NO;
+                }
+
+                if (_tmpPath && ![self _writeFileBytes:_data.bytes length:_scanOffset]) {
+                    return NO;
+                }
+
+                [_data replaceBytesInRange:NSMakeRange(0, _scanOffset) withBytes:NULL length:0];
+                _scanOffset = 0;
             }
         }
         break;  // No further complete part was found in this pass: wait for more data.
     }
 
-    return success;
+    return YES;
 }
 
 - (BOOL)appendBytes:(const void *)bytes length:(NSUInteger)length {
-    // Feed the bytes in bounded slices, parsing after each, so the cap below is judged on
-    // what the parser genuinely retains: an oversized argument part, or a malformed stream
-    // whose content contains the boundary token without the trailing CRLF (which wedges the
-    // parser and grows the buffer without bound). File-part content drains to disk as each
-    // slice is parsed. Judged on the whole read instead, one loopback or same-host-proxy read
-    // of more than 16 MB of file content — which the kernel does hand over — was refused as
-    // if it were retained, and a 1 GB upload answered 413.
+    // Feed bounded slices so a large socket read can drain to disk without
+    // being mistaken for a large retained field.
     const unsigned char *cursor = (const unsigned char *)bytes;
     NSUInteger remaining = length;
 
-    do {
+    while (remaining && (_state != kParserState_End)) {
         NSUInteger const slice = MIN(remaining, (NSUInteger)kMultiPartBufferSize);
 
         if (_data.length + slice > WSKMaxInMemoryBodyLength()) {
@@ -582,13 +601,9 @@ static NSData *_dashNewlineData = nil;
             return NO;
         }
 
-        if (slice) {
-            [_data appendBytes:cursor length:slice];
-        }
-
-        BOOL const success = [self _parseData];
-        // -_parseData drains whatever it consumed, so give the difference straight back rather
-        // than letting this parser's reservation ratchet upward across a long body.
+        [_data appendBytes:cursor length:slice];
+        BOOL const success = [self _parseDataAtEnd:NO];
+        // Return the reservation for the bytes just drained.
         [_workingReservation reserveBytes:_data.length];
 
         if (!success) {
@@ -597,13 +612,13 @@ static NSData *_dashNewlineData = nil;
 
         cursor += slice;
         remaining -= slice;
-    } while (remaining > 0);
+    }
 
     return YES;
 }
 
-- (BOOL)isAtEnd {
-    return (_state == kParserState_End);
+- (BOOL)finish {
+    return (_state == kParserState_End) || ([self _parseDataAtEnd:YES] && (_state == kParserState_End));
 }
 
 @end
@@ -615,6 +630,7 @@ static NSData *_dashNewlineData = nil;
 
 @implementation WSKMultiPartFormRequest {
     WSKMIMEStreamParser *_parser;
+    BOOL _writeFailed;
 }
 
 + (NSString *)mimeType {
@@ -630,11 +646,7 @@ static NSData *_dashNewlineData = nil;
     return self;
 }
 
-// Builds the error from the parser's own verdict rather than assuming the client's data was
-// malformed. Seven unrelated conditions come out of -appendBytes: as a bare NO — two per-request
-// size caps, two process-wide reservations, a part-count cap, a header cap, and a temp file that
-// could not be written. Reporting the last three as 400 tells a client never to retry something a
-// little free disk space or a moment's wait would fix.
+// Preserve distinctions between malformed input, resource limits and I/O errors.
 - (NSError *)_errorForParserFailure:(NSString *)description {
     if (_parser == nil) {
         // No parser to ask: either the boundary parameter was missing or unusable, or the body
@@ -655,7 +667,10 @@ static NSData *_dashNewlineData = nil;
 - (BOOL)open:(NSError **)error {
     NSString *const boundary = WSKExtractHeaderValueParameter(self.contentType, @"boundary");
 
-    _parser = [[WSKMIMEStreamParser alloc] initWithBoundary:boundary defaultControlName:nil arguments:_arguments files:_files depth:0 budget:[[WSKMIMEStreamBudget alloc] init]];
+    WSKMIMEStreamBudget *const budget = [[WSKMIMEStreamBudget alloc] init];
+    budget->request = self;
+    budget->maximumUploadSize = self.maximumUploadSize;
+    _parser = [[WSKMIMEStreamParser alloc] initWithBoundary:boundary defaultControlName:nil arguments:_arguments files:_files depth:0 budget:budget];
 
     if (_parser == nil) {
         if (error) {
@@ -669,7 +684,9 @@ static NSData *_dashNewlineData = nil;
 }
 
 - (BOOL)writeData:(NSData *)data error:(NSError **)error {
-    if (![_parser appendBytes:data.bytes length:data.length]) {
+    if (_writeFailed || ![_parser appendBytes:data.bytes length:data.length]) {
+        _writeFailed = YES;
+
         if (error) {
             *error = [self _errorForParserFailure:@"Failed continuing to parse multipart form data"];
         }
@@ -681,7 +698,7 @@ static NSData *_dashNewlineData = nil;
 }
 
 - (BOOL)close:(NSError **)error {
-    BOOL const atEnd = [_parser isAtEnd];
+    BOOL const atEnd = !_writeFailed && [_parser finish];
 
     if (!atEnd) {
         // Built BEFORE _parser is released: it is the only thing that knows why. Releasing first

@@ -90,8 +90,10 @@ class StorageRecovery(Runner):
         self.payload = hashlib.shake_256(b"storage recovery upload").digest(MIB)
 
     def snapshot(self, label):
+        # These are separate commands. Observe the file prefix first so the
+        # active-upload count cannot predate the very request that wrote it.
         sample = {"label": label, "elapsed": time.monotonic() - self.started,
-                  "resources": self.host.stats(), "fault": self.host.command("fault-stats")}
+                  "fault": self.host.command("fault-stats"), "resources": self.host.stats()}
         self.report["last_sample"] = sample
         self.samples.write(json.dumps(sample) + "\n")
         self.samples.flush()

@@ -38,8 +38,10 @@
 #endif
 #endif
 #import <dns_sd.h>
+#import <ifaddrs.h>
 #import <limits.h>
 #import <math.h>
+#import <net/if.h>
 #import <netinet/in.h>
 #import <objc/runtime.h>
 #import <signal.h>
@@ -178,6 +180,7 @@ static void _ExecuteMainThreadRunLoopSources(void) {
     CFRunLoopTimerRef _disconnectTimer;            // Accessed on main thread only
 
     NSDictionary<NSString *, id> *_options;
+    unsigned int _boundInterfaceIndex;
     NSSet<NSString *> *_allowedHostNames;
     NSLock *_allowedHostNamesLock;  // Immutable snapshots can change after Bonjour resolves.
     NSMutableDictionary<NSString *, NSString *> *_authenticationBasicAccounts;
@@ -693,6 +696,64 @@ static inline id _GetOption(NSDictionary<NSString *, id> *options, NSString *key
     return value ? value : defaultValue;
 }
 
+// Compare origins as tuples. Never infer a scheme from untrusted forwarding headers.
+// A Referer or DAV Destination may carry a path, but configured aliases must be origins.
+static NSArray *_OriginTuple(NSString *value, BOOL originOnly) {
+    if (![value isKindOfClass:[NSString class]] || [value rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound ||
+        [value containsString:@"\\"]) {
+        return nil;
+    }
+    NSURLComponents *const url = [NSURLComponents componentsWithString:value];
+    NSString *const scheme = url.scheme.lowercaseString;
+    BOOL const secure = [scheme isEqualToString:@"https"];
+    if ((!secure && ![scheme isEqualToString:@"http"]) || url.user || url.password || !url.host.length ||
+        (originOnly && ((url.path.length && ![url.path isEqualToString:@"/"]) || url.query || url.fragment))) {
+        return nil;
+    }
+    // NSURLComponents accepts a trailing colon as a missing port.
+    NSRange const delimiter = [value rangeOfString:@"://"];
+    if (delimiter.location == NSNotFound) {
+        return nil;
+    }
+    NSUInteger const start = NSMaxRange(delimiter);
+    NSRange const end = [value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"] options:0 range:NSMakeRange(start, value.length - start)];
+    NSUInteger const boundary = end.location == NSNotFound ? value.length : end.location;
+    if (boundary <= start || [value characterAtIndex:boundary - 1] == ':') {
+        return nil;
+    }
+    NSNumber *const port = url.port ? url.port : (secure ? @443 : @80);
+    if (port.integerValue < 1 || port.integerValue > 65535) {
+        return nil;
+    }
+    NSString *const host = url.host.lowercaseString;
+    return @[scheme, WSKHostNameWithoutRootLabel(host), port];
+}
+
+- (BOOL)acceptsOrigin:(NSString *)origin forRequest:(WSKRequest *)request {
+    // A Referer includes the referring path. Origin and configured aliases
+    // must contain only the scheme and authority.
+    NSString *const field = request.headers[@"Origin"];
+    BOOL const isOriginField = field && [origin isEqualToString:field];
+    NSArray *const candidate = _OriginTuple(origin, isOriginField);
+    NSString *const host = request.effectiveAuthority ? request.effectiveAuthority : request.headers[@"Host"];
+    if (!candidate || !host.length) {
+        return NO;
+    }
+    if ([candidate isEqual:_OriginTuple([@"http://" stringByAppendingString:host], YES)]) {
+        return YES;
+    }
+    for (NSString *alias in request.allowedOrigins) {
+        if ([candidate isEqual:_OriginTuple(alias, YES)]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (WSKResponse *)preflightRequest:(WSKRequest *)request {
+    return nil;
+}
+
 // The options dictionary is untyped, and every value below is consumed without a check:
 // a wrong class reaches an unrecognized selector (crash), and an out-of-range port is
 // silently truncated by htons() so the server binds something other than what was asked
@@ -706,6 +767,10 @@ static NSString *_ValidateOptions(NSDictionary<NSString *, id> *options) {
         WSKOption_BonjourTXTData: [NSDictionary class],
         WSKOption_RequestNATPortMapping: [NSNumber class],
         WSKOption_BindToLocalhost: [NSNumber class],
+        WSKOption_BindToInterface: [NSString class],
+        WSKOption_AllowedOrigins: [NSArray class],
+        WSKOption_MaxUploadSize: [NSNumber class],
+        WSKOption_MaxInFlightUploadSize: [NSNumber class],
         WSKOption_AllowedHostNames: [NSArray class],
         WSKOption_MaxPendingConnections: [NSNumber class],
         WSKOption_ServerName: [NSString class],
@@ -729,6 +794,23 @@ static NSString *_ValidateOptions(NSDictionary<NSString *, id> *options) {
         if (value && ![value isKindOfClass:expectedClass]) {
             return [NSString stringWithFormat:@"Option \"%@\" must be of class %@", key, NSStringFromClass(expectedClass)];
         }
+    }
+
+    for (NSString *origin in options[WSKOption_AllowedOrigins]) {
+        if (!_OriginTuple(origin, YES)) {
+            return @"AllowedOrigins must contain HTTP or HTTPS origins without credentials, paths, queries or fragments";
+        }
+    }
+    for (NSString *key in @[WSKOption_MaxUploadSize, WSKOption_MaxInFlightUploadSize]) {
+        NSNumber *const size = options[key];
+        if (size && (!isfinite(size.doubleValue) || size.doubleValue < 0 || ![size isEqualToNumber:@(size.unsignedIntegerValue)])) {
+            return [NSString stringWithFormat:@"%@ must be a nonnegative integer byte count", key];
+        }
+    }
+    NSString *const interface = options[WSKOption_BindToInterface];
+    if (interface && ([(NSNumber *)options[WSKOption_BindToLocalhost] boolValue] || [(NSNumber *)options[WSKOption_RequestNATPortMapping] boolValue] ||
+                      !interface.length || ![interface canBeConvertedToEncoding:NSASCIIStringEncoding] || strlen(interface.UTF8String) != interface.length)) {
+        return @"BindToInterface requires one interface name and cannot be combined with localhost binding or NAT port mapping";
     }
 
     NSNumber *const port = options[WSKOption_Port];
@@ -785,6 +867,14 @@ static inline NSString *_EncodeBase64(NSString *string) {
     if (listeningSocket >= 0) {
         int yes = 1;
         setsockopt(listeningSocket, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+        if (_boundInterfaceIndex && setsockopt(listeningSocket, useIPv6 ? IPPROTO_IPV6 : IPPROTO_IP, useIPv6 ? IPV6_BOUND_IF : IP_BOUND_IF, &_boundInterfaceIndex, sizeof(_boundInterfaceIndex)) != 0) {
+            if (error) {
+                *error = WSKMakePosixError(errno);
+            }
+            close(listeningSocket);
+            return -1;
+        }
 
         if (bind(listeningSocket, address, length) == 0) {
             if (listen(listeningSocket, (int)maxPendingConnections) == 0) {
@@ -929,6 +1019,15 @@ static inline NSString *_EncodeBase64(NSString *string) {
         WSK_LOG_WARNING(@"Could not reclaim abandoned request files: %@", temporaryError);
     }
 
+    NSString *const interface = _options[WSKOption_BindToInterface];
+    _boundInterfaceIndex = interface ? if_nametoindex(interface.UTF8String) : 0;
+    if (interface && !_boundInterfaceIndex) {
+        if (error) {
+            *error = WSKMakePosixError(ENXIO);
+        }
+        return NO;
+    }
+
     NSUInteger const configuredPort = [(NSNumber *)_GetOption(_options, WSKOption_Port, @0) unsignedIntegerValue];
     NSUInteger port = configuredPort;
     // When the caller asked for an OS-assigned port (0), reuse the port we were
@@ -1024,6 +1123,11 @@ static inline NSString *_EncodeBase64(NSString *string) {
         return NO;
     }
 
+    _listenerRun = [[WSKListenerRun alloc] init];
+    _allowedOrigins = [[NSArray alloc] initWithArray:_GetOption(_options, WSKOption_AllowedOrigins, @[]) copyItems:YES];
+    _maximumUploadSize = [(NSNumber *)_options[WSKOption_MaxUploadSize] unsignedIntegerValue];
+    NSUInteger const stagingLimit = [(NSNumber *)_options[WSKOption_MaxInFlightUploadSize] unsignedIntegerValue];
+    _uploadBudget = stagingLimit ? [[WSKUploadBudget alloc] initWithLimit:stagingLimit] : nil;
     _connectionClass = _GetOption(_options, WSKOption_ConnectionClass, [WSKConnection class]);
     _shouldAutomaticallyMapHEADToGET = [(NSNumber *)_GetOption(_options, WSKOption_AutomaticallyMapHEADToGET, @YES) boolValue];
     _disconnectDelay = [(NSNumber *)_GetOption(_options, WSKOption_ConnectedStateCoalescingInterval, @1.0) doubleValue];
@@ -1212,6 +1316,7 @@ static inline NSString *_EncodeBase64(NSString *string) {
 // the main queue.
 - (void)_stop {
     WSK_DCHECK(_source4 != NULL);
+    [_listenerRun revoke];
     _bonjourAttempt = nil;  // Invalidate queued notifications and CF callbacks before cancellation.
 
     if (_dnsService) {
@@ -1561,9 +1666,26 @@ static inline NSString *_EncodeBase64(NSString *string) {
     return url;
 }
 
+// The device's primary address may be unreachable through a scoped listener.
+static NSString *_IPv4AddressForInterface(unsigned int index) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) {
+        return nil;
+    }
+    NSString *address = nil;
+    for (struct ifaddrs *item = list; item; item = item->ifa_next) {
+        if (item->ifa_addr && item->ifa_addr->sa_family == AF_INET && (item->ifa_flags & IFF_UP) && if_nametoindex(item->ifa_name) == index) {
+            address = WSKStringFromSockAddr(item->ifa_addr, NO);
+            break;
+        }
+    }
+    freeifaddrs(list);
+    return address;
+}
+
 - (NSURL *)_serverURL {
     if (_source4) {
-        NSString *const ipAddress = _bindToLocalhost ? @"localhost" : WSKGetPrimaryIPAddress(NO);  // We can't really use IPv6 anyway as it doesn't work great with HTTP URLs in practice
+        NSString *const ipAddress = _bindToLocalhost ? @"localhost" : (_boundInterfaceIndex ? _IPv4AddressForInterface(_boundInterfaceIndex) : WSKGetPrimaryIPAddress(NO));
 
         if (ipAddress) {
             if (_port != 80) {
@@ -1810,11 +1932,13 @@ static inline NSString *_EncodeBase64(NSString *string) {
 @implementation WSKWebServer (GETHandlers)
 
 - (void)addGETHandlerForPath:(NSString *)path staticData:(NSData *)staticData contentType:(NSString *)contentType cacheAge:(NSUInteger)cacheAge {
+    NSData *const data = [staticData copy];
+    NSString *const type = contentType ? [contentType copy] : kWSKDefaultMimeType;
     [self addHandlerForMethod:@"GET"
                          path:path
                  requestClass:[WSKRequest class]
                  processBlock:^WSKResponse *(WSKRequest *request) {
-                     WSKResponse *response = [WSKDataResponse responseWithData:staticData contentType:contentType];
+                     WSKResponse *response = [WSKDataResponse responseWithData:data contentType:type];
                      response.cacheControlMaxAge = cacheAge;
                      return response;
                  }];
@@ -2021,34 +2145,28 @@ static NSString *_EscapeHTMLString(NSString *string) {
 
                 filePath = resolvedPath;
 
-                NSString *const fileType = [[[NSFileManager defaultManager] attributesOfItemAtPath:filePath error:NULL] fileType];
+                NSString *fileType = [[[NSFileManager defaultManager] attributesOfItemAtPath:filePath error:NULL] fileType];
 
                 if (fileType) {
                     if ([fileType isEqualToString:NSFileTypeDirectory]) {
-                        if (indexFilename) {
-                            // Resolved and contained like every other path this handler acts
-                            // on: appended unchecked, an indexFilename containing a separator
-                            // or ".." escapes the served root — -attributesOfItemAtPath:
-                            // follows intermediate components and WSKFileResponse's O_NOFOLLOW
-                            // guards only the final one. Host-app configuration rather than
-                            // client input, but the header states the containment guarantee
-                            // unconditionally.
-                            NSString *indexRelativePath = nil;
-                            NSString *const indexPath = WSKResolveWithinDirectory([filePath stringByAppendingPathComponent:indexFilename], directoryPath, &indexRelativePath);
-
-                            if (indexPath) {
-                                NSString *const indexType = [[[NSFileManager defaultManager] attributesOfItemAtPath:indexPath error:NULL] fileType];
-
-                                if ([indexType isEqualToString:NSFileTypeRegular]) {
-                                    return [WSKFileResponse responseWithFile:indexPath];
+                        NSString *indexPath = nil;
+                        BOOL visible = indexFilename.length > 0;
+                        if (!allowHiddenItems) {
+                            for (NSString *component in WSKPathComponentsSeparatedBySlash(indexFilename ? indexFilename : @"")) {
+                                if (WSKNameIsHidden(component)) {
+                                    visible = NO;
+                                    break;
                                 }
-                            } else {
-                                WSK_LOG_WARNING(@"Refusing index file \"%@\" under \"%@\": it does not resolve inside the served directory", indexFilename, relativePath);
                             }
                         }
-
-                        response = [server _responseWithContentsOfDirectory:filePath includingHiddenItems:allowHiddenItems];
-                    } else if ([fileType isEqualToString:NSFileTypeRegular]) {
+                        if (visible && [WSKServableFileTypeAtPath([filePath stringByAppendingPathComponent:indexFilename], directoryPath, allowHiddenItems, NULL, &indexPath) isEqualToString:NSFileTypeRegular]) {
+                            filePath = indexPath;
+                            fileType = NSFileTypeRegular;
+                        } else {
+                            response = [server _responseWithContentsOfDirectory:filePath includingHiddenItems:allowHiddenItems];
+                        }
+                    }
+                    if ([fileType isEqualToString:NSFileTypeRegular]) {
                         if (allowRangeRequests) {
                             response = [WSKFileResponse responseWithFile:filePath byteRange:request.byteRange isAttachment:NO ifRange:request.ifRange];
                             [response setValue:@"bytes" forAdditionalHeader:@"Accept-Ranges"];

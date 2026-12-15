@@ -34,6 +34,7 @@
 // Requires "HEADER_SEARCH_PATHS = $(SDKROOT)/usr/include/libxml2" in Xcode build settings
 #import "WSKWebDAVServer.h"
 
+#import <dirent.h>
 #import <libxml/parser.h>
 #import <libxml/uri.h>
 #import <libxml/valid.h>
@@ -55,6 +56,10 @@
 // we receive, not what a handler subsequently builds out of them. A 16 MB PROPFIND body
 // of empty elements took the process from 5 MB to 561 MB and still answered 207.
 #define kDAVMaxRequestBodyLength (256 * 1024)
+#define kDAVMaxListingEntries 32768
+#define kDAVMaxListingLength (8 * 1024 * 1024)
+#define kDAVMaxLocks 256
+#define kDAVMaxLockSeconds 600
 
 // What a PROPFIND body asked for. The old model was a bitmask of the four live properties and an
 // unrecognised name was logged and dropped — which is why a requested-but-unavailable property got
@@ -116,6 +121,40 @@ static DAVProperties _DAVLivePropertyForName(NSString *namespaceHref, NSString *
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Apply the XML limit both to known lengths before 100 Continue and to bytes
+// delivered after dechunking and content decoding.
+@interface WSKDAVDataRequest : WSKDataRequest
+@end
+
+@implementation WSKDAVDataRequest
+- (NSUInteger)maximumBodyLength {
+    return MIN([super maximumBodyLength], kDAVMaxRequestBodyLength);
+}
+
+- (BOOL)writeData:(NSData *)data error:(NSError **)error {
+    NSUInteger const limit = self.maximumBodyLength;
+    if (self.data.length > limit || data.length > limit - self.data.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:kWSKErrorDomain code:kWSKRequestBodyError_TooLarge userInfo:nil];
+        }
+        return NO;
+    }
+    return [super writeData:data error:error];
+}
+@end
+
+// Finder requests exclusive Depth: 0 write locks. Keep a bounded, per-server
+// registry. Mutation checks and lock changes share the filesystem commit lock.
+@interface WSKDAVLock : NSObject
+@property (nonatomic, copy) NSString *token;
+@property (nonatomic, copy) NSString *root;
+@property (nonatomic, copy, nullable) NSString *owner;
+@property (nonatomic) NSTimeInterval expires;
+@end
+
+@implementation WSKDAVLock
+@end
+
 @interface WSKWebDAVServer (Methods)
 - (nullable WSKResponse *)performOPTIONS:(WSKRequest *)request;
 - (nullable WSKResponse *)performGET:(WSKRequest *)request;
@@ -138,6 +177,7 @@ NS_ASSUME_NONNULL_END
     // COPY or recursive removal can delay other commits; using one lock also covers path aliases
     // and overlapping collections without retaining a growing registry of per-path locks.
     NSObject *_resourceMutationLock;
+    NSMutableDictionary<NSString *, WSKDAVLock *> *_locks;
 }
 
 @dynamic delegate;
@@ -149,25 +189,26 @@ NS_ASSUME_NONNULL_END
         // or a trailing separator — which fails closed, i.e. every request gets a 403.
         _uploadDirectory = [[path stringByStandardizingPath] copy];
         _resourceMutationLock = [[NSObject alloc] init];
+        _locks = [NSMutableDictionary dictionary];
         WSKWebDAVServer *const __unsafe_unretained server = self;
 
         // 9.1 PROPFIND method
         [self addDefaultHandlerForMethod:@"PROPFIND"
-                            requestClass:[WSKDataRequest class]
+                            requestClass:[WSKDAVDataRequest class]
                             processBlock:^WSKResponse *(WSKRequest *request) {
                                 return [server performPROPFIND:(WSKDataRequest *)request];
                             }];
 
         // 9.2 PROPPATCH method
         [self addDefaultHandlerForMethod:@"PROPPATCH"
-                            requestClass:[WSKDataRequest class]
+                            requestClass:[WSKDAVDataRequest class]
                             processBlock:^WSKResponse *(WSKRequest *request) {
                                 return [server performPROPPATCH:(WSKDataRequest *)request];
                             }];
 
         // 9.3 MKCOL Method
         [self addDefaultHandlerForMethod:@"MKCOL"
-                            requestClass:[WSKDataRequest class]
+                            requestClass:[WSKDAVDataRequest class]
                             processBlock:^WSKResponse *(WSKRequest *request) {
                                 return [server performMKCOL:(WSKDataRequest *)request];
                             }];
@@ -209,7 +250,7 @@ NS_ASSUME_NONNULL_END
 
         // 9.10 LOCK method
         [self addDefaultHandlerForMethod:@"LOCK"
-                            requestClass:[WSKDataRequest class]
+                            requestClass:[WSKDAVDataRequest class]
                             processBlock:^WSKResponse *(WSKRequest *request) {
                                 return [server performLOCK:(WSKDataRequest *)request];
                             }];
@@ -353,10 +394,6 @@ static inline BOOL _HeaderTokenIs(NSString *value, NSString *token) {
     return WSKResolvedPathForRelativePath(relativePath, _uploadDirectory, _allowHiddenItems, outHidden);
 }
 
-// A unique, hidden sibling of `path`. Building a replacement here — rather than removing
-// what is already at `path` and writing over it — keeps the destination intact until the
-// new content is complete on disk, and keeps the final swap a rename(2) within a single
-// directory, which is atomic and cannot fail for being cross-volume.
 // Dead properties — the arbitrary name/value pairs PROPPATCH stores — live in a single extended
 // attribute holding a property list keyed in Clark notation ("{namespace}localname"). One blob
 // rather than one xattr per property so the key never has to be escaped into an xattr name, and so
@@ -366,55 +403,48 @@ static inline BOOL _HeaderTokenIs(NSString *value, NSString *token) {
 // putting it there would widen the API for a build-graph reason. See the structural-cleanup note.
 static NSString *const kDAVDeadPropertyAttribute = @"com.webserverkit.dav.deadproperties";
 
-static NSDictionary<NSString *, NSString *> *_DeadPropertiesAtPathOrDescriptor(NSString *path, int descriptor) {
-    const char *const filePath = [path fileSystemRepresentation];
-    const char *const attribute = [kDAVDeadPropertyAttribute UTF8String];
-    ssize_t const size = (descriptor >= 0) ? fgetxattr(descriptor, attribute, NULL, 0, 0, 0) : getxattr(filePath, attribute, NULL, 0, 0, 0);
-
-    if (size <= 0) {
-        return @{};  // None stored, or the filesystem does not keep them.
-    }
-
-    NSMutableData *const data = [NSMutableData dataWithLength:(NSUInteger)size];
-
-    ssize_t const read = (descriptor >= 0) ? fgetxattr(descriptor, attribute, data.mutableBytes, (size_t)size, 0, 0) : getxattr(filePath, attribute, data.mutableBytes, (size_t)size, 0, 0);
-    if (read != size) {
-        return @{};
-    }
-
-    NSObject *const stored = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
-
-    // Whatever was in the attribute is not necessarily what we put there — another tool can write
-    // this xattr — so the shape is checked rather than assumed.
-    return [stored isKindOfClass:[NSDictionary class]] ? (NSDictionary<NSString *, NSString *> *)stored : @{};
-}
-
-static NSDictionary<NSString *, NSString *> *_DeadPropertiesAtPath(NSString *path) {
-    return _DeadPropertiesAtPathOrDescriptor(path, -1);
-}
-
 // What one resource may accumulate in dead properties, across every PROPPATCH ever sent to it.
 // kDAVMaxRequestBodyLength bounds a single request; this bounds the STORE, which is the quantity
 // that outlives the request — it survives restarts, it is echoed back amplified by every allprop
 // PROPFIND, and nothing else reclaims it. Without it a client could keep adding properties
 // indefinitely: measured at 1.28 MB on a 19-byte file, answered by a 1.29 MB PROPFIND response.
 //
-// 64 KB is far above what real clients store here (Finder's dead properties are tens of bytes) and
-// small enough that a Depth:1 listing of a large directory cannot be inflated into a memory problem.
 #define kDAVMaxDeadPropertyStorageLength (64 * 1024)
+
+static NSUInteger _PropertyValueLength(NSObject *value) {
+    return [value isKindOfClass:[NSData class]] ? [(NSData *)value length] : [(NSString *)value length];
+}
+
+// Plists may deduplicate repeated values. Apply the same cumulative bound on
+// expanded values when writing as when reading, across successive updates.
+static BOOL _ConsumePropertyBudget(NSString *key, NSObject *value, NSUInteger *remaining) {
+    NSUInteger const length = key.length + _PropertyValueLength(value);
+    if (length > *remaining) {
+        return NO;
+    }
+    *remaining -= length;
+    return YES;
+}
 
 // NO on failure, with errno left as the filesystem set it. Filesystems that cannot store extended
 // attributes at all — exFAT among them — report ENOTSUP, and the caller turns that into a
 // per-property 403 rather than pretending the property was stored. Over the storage cap it reports
 // EDQUOT, which the caller maps to 507: "no room" is what happened, and it is not the client's
 // request that was forbidden.
-static BOOL _SetDeadPropertiesAtPath(NSString *path, NSDictionary<NSString *, NSString *> *properties) {
+static BOOL _SetDeadPropertiesAtPath(NSString *path, NSDictionary<NSString *, id> *properties) {
     const char *const filePath = [path fileSystemRepresentation];
 
     if (properties.count == 0) {
         return (removexattr(filePath, [kDAVDeadPropertyAttribute UTF8String], 0) == 0) || (errno == ENOATTR);
     }
 
+    NSUInteger remaining = kDAVMaxRequestBodyLength;
+    for (NSString *key in properties) {
+        if (!_ConsumePropertyBudget(key, properties[key], &remaining)) {
+            errno = EDQUOT;
+            return NO;
+        }
+    }
     NSData *const data = [NSPropertyListSerialization dataWithPropertyList:properties format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
 
     if (data == nil) {
@@ -493,7 +523,7 @@ static BOOL _IsWholeUTF8String(NSString *string, const char *utf8) {
 // Can this local name be written back as an XML element name? Neither a colon nor a closing brace
 // can appear in an NCName, and each arrives here for exactly one reason.
 //
-// A COLON: the parse ran with XML_PARSE_RECOVER (a settled choice), so a property whose namespace
+// A COLON: PROPFIND reads with XML_PARSE_RECOVER, so a property whose namespace
 // prefix was never DECLARED survives with the prefix baked into node->name — "Z:note", with
 // node->ns NULL and nothing anywhere declaring Z.
 //
@@ -610,7 +640,7 @@ static NSString *_Nullable _DeadPropertyElement(NSString *key) {
     NSString *const href = [key substringWithRange:NSMakeRange(1, close.location - 1)];
     NSString *const name = [key substringFromIndex:(close.location + 1)];
 
-    if (!_PropertyLocalNameIsRepresentable(name)) {
+    if (!href.length || !_PropertyNamespaceIsRepresentable(href) || !_PropertyLocalNameIsRepresentable(name)) {
         return nil;
     }
 
@@ -619,6 +649,125 @@ static NSString *_Nullable _DeadPropertyElement(NSString *key) {
     }
 
     return [NSString stringWithFormat:@"<W:%@ xmlns:W=\"%@\"/>", _XMLEscape(name), _XMLEscape(href)];
+}
+
+// Writes and persisted XML require declared namespaces and well-formed XML.
+// Preserve whitespace in property values and reject DTDs.
+static xmlDocPtr _StrictDAVDocument(NSData *data) {
+    if (data.length == 0 || data.length > kDAVMaxRequestBodyLength) {
+        return NULL;
+    }
+    xmlParserCtxtPtr const context = xmlNewParserCtxt();
+    if (!context) {
+        return NULL;
+    }
+    xmlDocPtr document = xmlCtxtReadMemory(context, data.bytes, (int)data.length, NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR);
+    if (document && (!context->wellFormed || !context->nsWellFormed || document->intSubset || document->extSubset || !xmlDocGetRootElement(document))) {
+        xmlFreeDoc(document);
+        document = NULL;
+    }
+    xmlFreeParserCtxt(context);
+    return document;
+}
+
+static BOOL _IsDAVElement(xmlNodePtr node, const char *name) {
+    return node && node->type == XML_ELEMENT_NODE && xmlStrEqual(node->name, (const xmlChar *)name) &&
+           node->ns && xmlStrEqual(node->ns->href, (const xmlChar *)"DAV:");
+}
+
+// Preserve inherited namespaces and language when detaching the property. Keep
+// plain values as strings for compatibility. NSData holds one complete XML element.
+static NSData *_PropertyXML(xmlNodePtr node) {
+    xmlDocPtr const document = xmlNewDoc((const xmlChar *)"1.0");
+    xmlNodePtr const copy = document ? xmlDocCopyNode(node, document, 1) : NULL;
+    NSData *result = nil;
+    if (copy) {
+        xmlDocSetRootElement(document, copy);
+        xmlChar *const language = xmlNodeGetLang(node);
+        if (language) {
+            xmlNodeSetLang(copy, language);
+            xmlFree(language);
+        }
+        xmlBufferPtr const buffer = xmlBufferCreate();
+        if (buffer && xmlReconciliateNs(document, copy) >= 0 && xmlNodeDump(buffer, document, copy, 0, 0) >= 0) {
+            result = [NSData dataWithBytes:xmlBufferContent(buffer) length:(NSUInteger)xmlBufferLength(buffer)];
+        }
+        if (buffer) {
+            xmlBufferFree(buffer);
+        }
+    }
+    if (document) {
+        xmlFreeDoc(document);
+    }
+    return result;
+}
+
+static NSObject *_PropertyValue(xmlNodePtr node) {
+    xmlChar *const language = xmlNodeGetLang(node);
+    if (language) {
+        xmlFree(language);
+        return _PropertyXML(node);
+    }
+    xmlNodePtr const child = node->children;
+    if (node->properties || (child && (child->type != XML_TEXT_NODE || child->next))) {
+        return _PropertyXML(node);
+    }
+    return child ? [NSString stringWithUTF8String:(const char *)child->content] : @"";
+}
+
+// Only an absent or unsupported attribute is an empty store. A read failure prevents PROPPATCH
+// from overwriting metadata. PROPFIND can still publish the live properties.
+static NSDictionary<NSString *, id> *_DeadPropertiesAtPathOrDescriptor(NSString *path, int descriptor) {
+    const char *const filePath = path.fileSystemRepresentation;
+    const char *const attribute = kDAVDeadPropertyAttribute.UTF8String;
+    ssize_t const size = (descriptor >= 0) ? fgetxattr(descriptor, attribute, NULL, 0, 0, 0) : getxattr(filePath, attribute, NULL, 0, 0, 0);
+    if (size < 0) {
+        return (errno == ENOATTR || errno == ENOTSUP) ? @{} : nil;
+    }
+    if (size == 0 || size > kDAVMaxDeadPropertyStorageLength) {
+        return nil;
+    }
+    NSMutableData *const data = [NSMutableData dataWithLength:(NSUInteger)size];
+    ssize_t const count = (descriptor >= 0) ? fgetxattr(descriptor, attribute, data.mutableBytes, data.length, 0, 0) : getxattr(filePath, attribute, data.mutableBytes, data.length, 0, 0);
+    if (count != size) {
+        return nil;
+    }
+    NSDictionary *const stored = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+    if (![stored isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    // A binary plist can reuse one large value many times. Bound expansion too.
+    NSUInteger remaining = kDAVMaxRequestBodyLength;
+    NSMutableDictionary *const validated = [NSMutableDictionary dictionary];
+    for (NSString *key in stored) {
+        NSObject *value = stored[key];
+        if (![key isKindOfClass:[NSString class]] || (![value isKindOfClass:[NSString class]] && ![value isKindOfClass:[NSData class]])) {
+            return nil;
+        }
+        if (!_ConsumePropertyBudget(key, value, &remaining)) {
+            return nil;
+        }
+        if ([value isKindOfClass:[NSData class]]) {
+            xmlDocPtr const document = _StrictDAVDocument((NSData *)value);
+            if (!document) {
+                return nil;
+            }
+            xmlNodePtr const node = xmlDocGetRootElement(document);
+            NSString *const name = [NSString stringWithUTF8String:(const char *)node->name];
+            NSString *const href = _PropertyNamespaceHref(node);
+            value = [_DeadPropertyKey(href, name) isEqualToString:key] && _PropertyNamespaceIsRepresentable(href) ? _PropertyXML(node) : nil;
+            xmlFreeDoc(document);
+            if (!value) {
+                return nil;
+            }
+        }
+        validated[key] = value;
+    }
+    return validated;
+}
+
+static NSDictionary<NSString *, id> *_DeadPropertiesAtPath(NSString *path) {
+    return _DeadPropertiesAtPathOrDescriptor(path, -1);
 }
 
 static WSKErrorResponse *_ResponseIfRequestBodyTooLarge(WSKDataRequest *request) {
@@ -811,7 +960,7 @@ static inline BOOL _IsMacFinder(WSKRequest *request) {
 // OPTIONS concluded the method was unavailable and never tried it, while the server would have
 // answered it perfectly well.
 //
-// Two lists because the lock stub is Finder-only: for everyone else LOCK answers 405, and one
+// Two lists because acquiring a lock is Finder-only: for everyone else LOCK answers 405, and one
 // shared constant meant that 405's own Allow header LISTED the method it was refusing — §15.5.6
 // defines Allow as the target's currently supported methods, and for that client LOCK is not
 // one. The DAV class header has always made this per-client distinction; Allow now tells the
@@ -836,6 +985,150 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
     WSKResponse *const response = [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_MethodNotAllowed message:@"%@", message];
     [response setValue:_AllowedMethodsForRequest(request) forAdditionalHeader:@"Allow"];
     return response;
+}
+
+// A separately synchronized snapshot lets readers query lockdiscovery without
+// blocking on a long COPY. Writers always hold _resourceMutationLock first.
+- (NSDictionary<NSString *, WSKDAVLock *> *)_activeLocks {
+    @synchronized(_locks) {
+        NSTimeInterval const now = NSProcessInfo.processInfo.systemUptime;
+        for (NSString *path in _locks.allKeys) {
+            if (_locks[path].expires <= now) {
+                [_locks removeObjectForKey:path];
+            }
+        }
+        return [_locks copy];
+    }
+}
+
+static NSString *_LockKey(NSString *path) {
+    // A case-only alias on a case-insensitive share must not bypass the lock.
+    return path.precomposedStringWithCanonicalMapping.lowercaseString;
+}
+
+- (void)_removeLocksAtPath:(NSString *)path includeRoot:(BOOL)includeRoot {
+    NSString *const key = _LockKey(path);
+    @synchronized(_locks) {
+        for (NSString *item in _locks.allKeys) {
+            if ((includeRoot && [item isEqualToString:key]) || _PathIsInsideDirectoryOnDisk(item, key)) {
+                [_locks removeObjectForKey:item];
+            }
+        }
+    }
+}
+
+static NSString *_ActiveLockXML(WSKDAVLock *lock, NSUInteger seconds) {
+    NSMutableString *const xml = [NSMutableString stringWithString:@"<D:activelock>\n<D:locktype><D:write/></D:locktype>\n<D:lockscope><D:exclusive/></D:lockscope>\n<D:depth>0</D:depth>\n"];
+    if (lock.owner) {
+        [xml appendFormat:@"<D:owner><D:href>%@</D:href></D:owner>\n", _XMLEscape(lock.owner)];
+    }
+    [xml appendFormat:@"<D:timeout>Second-%lu</D:timeout>\n", (unsigned long)seconds];
+    [xml appendFormat:@"<D:locktoken><D:href>%@</D:href></D:locktoken>\n", _XMLEscape(lock.token)];
+    [xml appendFormat:@"<D:lockroot><D:href>%@</D:href></D:lockroot>\n</D:activelock>\n", _XMLEscape(lock.root)];
+    return xml;
+}
+
+static NSString *_ScanCodedURL(NSScanner *scanner) {
+    NSString *url = nil;
+    if (![scanner scanString:@"<" intoString:NULL] || ![scanner scanUpToString:@">" intoString:&url] || ![scanner scanString:@">" intoString:NULL]) {
+        return nil;
+    }
+    return [url rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound ? url : nil;
+}
+
+// RFC 4918 §10.4. Conditions within a list are ANDed. Alternative lists are
+// ORed. Only a positive token matching the tagged resource in a successful list
+// authorizes a write. Every affected lock still needs its own token.
+- (WSKResponse *)_davConditionFailure:(WSKRequest *)request path:(NSString *)path writes:(NSArray<NSString *> *)writes {
+    NSString *const header = request.headers[@"If"];
+    NSDictionary<NSString *, WSKDAVLock *> *const locks = [self _activeLocks];
+    if (!header && !locks.count) {
+        return nil;
+    }
+    NSMutableSet<NSString *> *const submitted = [NSMutableSet set];
+    if (header) {
+        WSKErrorResponse *const invalid = [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Malformed DAV If header"];
+        WSKErrorResponse *const failed = [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"DAV If condition failed"];
+        NSScanner *const scanner = [NSScanner scannerWithString:header];
+        scanner.caseSensitive = YES;
+        BOOL const tagged = [header hasPrefix:@"<"];
+        BOOL matched = NO;
+        do {
+            NSString *resource = path;
+            if (tagged) {
+                NSString *const uri = _ScanCodedURL(scanner);
+                BOOL foreign = NO;
+                NSString *const relative = uri ? [self _localPathForURI:uri request:request foreign:&foreign] : nil;
+                BOOL hidden = NO;
+                resource = relative ? [self _resolvedPathForRelativePath:relative hidden:&hidden] : nil;
+                if (!resource || hidden) {
+                    return foreign ? failed : invalid;
+                }
+            }
+            if (![scanner scanString:@"(" intoString:NULL]) {
+                return invalid;
+            }
+            WSKDAVLock *const lock = locks[_LockKey(resource)];
+            struct stat metadata;
+            NSString *const tag = stat(resource.fileSystemRepresentation, &metadata) == 0 && S_ISREG(metadata.st_mode) ? WSKEntityTagForFileInfo(&metadata) : nil;
+            do {
+                BOOL success = YES;
+                BOOL submittedToken = NO;
+                do {
+                    BOOL const negate = [scanner scanString:@"Not" intoString:NULL];
+                    BOOL present;
+                    if ([scanner scanString:@"[" intoString:NULL]) {
+                        [scanner scanString:@"W/" intoString:NULL];
+                        if (![scanner scanString:@"\"" intoString:NULL]) {
+                            return invalid;
+                        }
+                        NSString *opaque = @"";
+                        [scanner scanUpToString:@"\"" intoString:&opaque];
+                        if (![scanner scanString:@"\"" intoString:NULL] || ![scanner scanString:@"]" intoString:NULL]) {
+                            return invalid;
+                        }
+                        present = [tag isEqualToString:[NSString stringWithFormat:@"\"%@\"", opaque]];
+                    } else {
+                        NSString *const token = _ScanCodedURL(scanner);
+                        if (!token) {
+                            return invalid;
+                        }
+                        present = [lock.token isEqualToString:token];
+                        if (present && !negate) {
+                            submittedToken = YES;
+                        }
+                    }
+                    success = success && (present != negate);
+                } while (![scanner scanString:@")" intoString:NULL]);
+                if (success) {
+                    matched = YES;
+                    if (submittedToken) {
+                        [submitted addObject:lock.token];
+                    }
+                }
+            } while ([scanner scanString:@"(" intoString:NULL]);
+        } while (tagged && !scanner.isAtEnd);
+        if (!scanner.isAtEnd) {
+            return invalid;
+        }
+        if (!matched) {
+            return failed;
+        }
+    }
+    BOOL const recursive = [request.method isEqualToString:@"DELETE"] || [request.method isEqualToString:@"MOVE"] || [request.method isEqualToString:@"COPY"];
+    for (NSString *write in writes) {
+        NSString *const key = _LockKey(write);
+        BOOL const membership = recursive || [request.method isEqualToString:@"MKCOL"] ||
+                                ([request.method isEqualToString:@"PUT"] && ![[NSFileManager defaultManager] fileExistsAtPath:write]);
+        for (NSString *item in locks) {
+            BOOL const affects = [item isEqualToString:key] || (recursive && _PathIsInsideDirectoryOnDisk(item, key)) ||
+                                 (membership && [item isEqualToString:key.stringByDeletingLastPathComponent]);
+            if (affects && ![submitted containsObject:(NSString *_Nonnull)locks[item].token]) {
+                return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Locked message:@"A DAV lock token is required"];
+            }
+        }
+    }
+    return nil;
 }
 
 - (WSKResponse *)performOPTIONS:(WSKRequest *)request {
@@ -884,6 +1177,13 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Downloading \"%@\" is not allowed", relativePath];
     }
 
+    if (request.headers[@"If"]) {
+        WSKResponse *const failure = [self _davConditionFailure:request path:absolutePath writes:@[]];
+        if (failure) {
+            return failure;
+        }
+    }
+
     // Because HEAD requests are mapped to GET ones, we need to handle directories but it's OK to return nothing per http://webdav.org/specs/rfc4918.html#rfc.section.9.4
     if (isDirectory) {
         return [WSKResponse response];
@@ -925,11 +1225,25 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
     return response;
 }
 
-- (WSKResponse *)performPUT:(WSKFileRequest *)request {
-    if ([request hasByteRange]) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Range uploads not supported"];
+// Reject a forbidden upload before 100 Continue or writing a temporary file.
+// The handler still resolves and checks the destination again at commit.
+- (WSKResponse *)preflightRequest:(WSKRequest *)request {
+    WSKResponse *const failure = [super preflightRequest:request];
+    if (failure) {
+        return failure;
     }
+    if ([request.method isEqualToString:@"PUT"] && [request isKindOfClass:[WSKFileRequest class]]) {
+        BOOL hidden = NO;
+        NSString *const path = [self _resolvedPathForRelativePath:request.path hidden:&hidden];
+        if (!path || hidden || ![self _checkFileExtensionForName:request.path.lastPathComponent resolvedName:path.lastPathComponent]) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Uploading to \"%@\" is not allowed", request.path];
+        }
+        return [self _davConditionFailure:request path:path writes:@[path]];
+    }
+    return nil;
+}
 
+- (WSKResponse *)performPUT:(WSKFileRequest *)request {
     // The uploaded body only exists on disk once the connection has recognized the
     // request's framing and opened the request — -temporaryPath names a file that is never
     // created when -hasBody is NO. Reject that here, before any filesystem work: a PUT
@@ -1026,6 +1340,10 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
             } else {
                 commitFailure = [self _preconditionFailureForRequest:request atPath:absolutePath];
 
+                if (!commitFailure) {
+                    commitFailure = [self _davConditionFailure:request path:absolutePath writes:@[absolutePath]];
+                }
+
                 if (!commitFailure && ![fileManager moveItemAtPath:request.temporaryPath toPath:stagingPath error:&error]) {
                     commitFailure = [WSKErrorResponse responseWithServerError:WSKServerErrorStatusCodeForError(error) underlyingError:error message:@"Failed moving uploaded file to \"%@\"", relativePath];
                 }
@@ -1069,37 +1387,6 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
     }
 
     return [WSKResponse responseWithStatusCode:(existing ? kWSKHTTPStatusCode_NoContent : kWSKHTTPStatusCode_Created)];
-}
-
-// Does a Destination authority name THIS server? Compared by host NAME only.
-//
-// Scheme and port are deliberately NOT compared. The priority deployment terminates TLS upstream
-// (Tailscale Serve) and may translate ports, so a legitimate client says
-// "Destination: https://puck.tailnet.ts.net/x" while talking plaintext to an ephemeral local port —
-// comparing either would refuse exactly that deployment. This is the same ruling already recorded
-// for the Host allow-list's removed port comparison, and it costs nothing: an attacker who can set
-// Destination can set the path anyway, so the check exists to make a cross-server request FAIL
-// rather than to authorize anything.
-//
-// The Host header has already been validated as a name this server answers to (in the connection,
-// ahead of every handler), so matching against it is enough; the configured allow-list is also
-// accepted so a client addressing the destination by another legitimate spelling still works. Every
-// Destination in the recorded trace corpus is an absolute URI whose authority equals its Host.
-- (BOOL)_destinationHost:(NSString *)destinationHost isThisServer:(NSString *)hostHeader {
-    if (destinationHost.length == 0) {
-        return YES;  // Authority-less destination: same server
-    }
-
-    // NOT put through WSKSplitAuthority: -[NSURL host] has already removed any brackets and port,
-    // and an unbracketed IPv6 literal would be mis-split at its last colon.
-    NSString *const destinationName = WSKHostNameWithoutRootLabel([destinationHost lowercaseString]);
-    NSString *hostName = nil;
-
-    if (WSKSplitAuthority(hostHeader, &hostName, NULL, NULL) && [destinationName isEqualToString:hostName]) {
-        return YES;
-    }
-
-    return [self.allowedHostNames containsObject:destinationName];
 }
 
 - (WSKResponse *)performDELETE:(WSKRequest *)request {
@@ -1219,6 +1506,11 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
             return finalFailure;
         }
 
+        WSKResponse *const lockFailure = [self _davConditionFailure:request path:absolutePath writes:@[absolutePath]];
+        if (lockFailure) {
+            return lockFailure;
+        }
+
         // Atomic from the client's point of view, and answering with an errno so a lost race reads as
         // one: the removability walk above vets a SNAPSHOT, which cannot close a window against a
         // second client writing into the tree. See WSKRemoveItemAtPath.
@@ -1234,6 +1526,7 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
 
             return [WSKErrorResponse responseWithServerError:(WSKServerErrorHTTPStatusCode)status underlyingError:error message:@"Failed deleting \"%@\"", relativePath];
         }
+        [self _removeLocksAtPath:absolutePath includeRoot:YES];
     }
 
     if ([self.delegate respondsToSelector:@selector(davServer:didDeleteItemAtPath:)]) {
@@ -1320,6 +1613,14 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
             return _MethodNotAllowed(request, @"Collection \"%@\" already exists", relativePath);
         }
 
+        WSKResponse *failureResponse = [self _preconditionFailureForRequest:request atPath:absolutePath];
+        if (!failureResponse) {
+            failureResponse = [self _davConditionFailure:request path:absolutePath writes:@[absolutePath]];
+        }
+        if (failureResponse) {
+            return failureResponse;
+        }
+
         NSError *error = nil;
 
         if (![[NSFileManager defaultManager] createDirectoryAtPath:absolutePath withIntermediateDirectories:NO attributes:nil error:&error]) {
@@ -1384,6 +1685,35 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
     return WSKPathsNameTheSameFile(path1, path2);
 }
 
+// Split on the literal URI delimiters before decoding. Use the same port, scheme
+// and explicit reverse-proxy aliases as the browser origin check.
+- (NSString *)_localPathForURI:(NSString *)value request:(WSKRequest *)request foreign:(BOOL *)foreign {
+    if (!value.length || [value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"?#"]].location != NSNotFound) {
+        return nil;
+    }
+    NSString *path = value;
+    if ([value hasPrefix:@"///"]) {
+        path = [value substringFromIndex:2];
+    } else if (![value hasPrefix:@"/"] || [value hasPrefix:@"//"]) {
+        NSString *const uri = [value hasPrefix:@"//"] ? [@"http:" stringByAppendingString:value] : value;
+        NSRange const scheme = [uri rangeOfString:@"://" options:NSLiteralSearch];
+        if (scheme.location == NSNotFound || !scheme.location) {
+            return nil;
+        }
+        NSUInteger const start = NSMaxRange(scheme);
+        NSRange const slash = [uri rangeOfString:@"/" options:NSLiteralSearch range:NSMakeRange(start, uri.length - start)];
+        if (slash.location == NSNotFound || slash.location == start) {
+            return nil;
+        }
+        if (![self acceptsOrigin:[uri substringToIndex:slash.location] forRequest:request]) {
+            *foreign = YES;
+            return nil;
+        }
+        path = [uri substringFromIndex:slash.location];
+    }
+    return WSKUnescapeURLString(path);
+}
+
 - (WSKResponse *)performCOPY:(WSKRequest *)request isMove:(BOOL)isMove {
     // RFC 4918 §9.8.3: "Depth: 0" copies the collection itself WITHOUT its members, and an absent
     // header means infinity. The value was validated and then discarded — the implementation
@@ -1417,60 +1747,19 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
     NSString *const destinationHeader = request.headers[@"Destination"];
     NSString *const hostHeader = request.headers[@"Host"];
 
-    // Host is required because HTTP/1.1 requires it, and nothing else here enforces that;
-    // its *value* is deliberately never consulted below — Destination is parsed as a URI,
-    // never by substring-searching the Host value (a Host of "x" turns "/victim.txt" into
-    // "/t" that way, silently relocating the file).
-    if ((destinationHeader.length == 0) || (hostHeader.length == 0)) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Malformed 'Destination' header: %@", destinationHeader];
+    NSString *const overwriteHeader = request.headers[@"Overwrite"];
+    if (overwriteHeader && !_HeaderTokenIs(overwriteHeader, @"T") && !_HeaderTokenIs(overwriteHeader, @"F")) {
+        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Invalid Overwrite header"];
     }
-
-    // The same fragment truncation the request-line validator refuses, at the one place it can
-    // still arrive: HTTP stacks sanitize a URL they put in the request line but never a header
-    // value, so curl strips '#' from the target and passes it through here untouched — a
-    // target-only guard is defeated by any client doing that.
-    // Literal: a refusal guard, so a "#" hidden from the default search by a following mark would
-    // fail OPEN. Not reachable (header values are Latin-1-decoded), but this is the direction to be sure of.
-    if ([destinationHeader rangeOfString:@"#" options:NSLiteralSearch].location != NSNotFound) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Malformed 'Destination' header: a fragment is not part of a request target: %@", destinationHeader];
+    // Keep the protective MOVE default. Only COPY assumes overwrite when omitted.
+    BOOL const mayOverwrite = overwriteHeader ? _HeaderTokenIs(overwriteHeader, @"T") : !isMove;
+    if (!hostHeader.length) {
+        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Missing Host header"];
     }
-
-    // RFC 4918 lets Destination be an absolute URI or an absolute path. Take the path
-    // component of the URI form, and the value itself otherwise — then percent-decode
-    // exactly once, since CFURLCopyPath leaves the escapes in place (the same split
-    // WSKConnection uses to derive request.path).
-    NSString *dstRelativePath = nil;
-
-    // RFC 3986 §4.2: a value beginning "//" is a network-path reference and CARRIES an authority, so
-    // it belongs with the absolute form below rather than in the path branch. Choosing the branch on
-    // a leading "/" alone put it in the path branch, where the authority was silently reinterpreted
-    // as a directory name — so the foreign-Destination check never ran, and after one MKCOL of that
-    // name a COPY wrote locally under 201 while the same request in absolute form answered 502.
-    // A scheme is prepended so ONE parser handles both forms; "///path" then parses with an EMPTY
-    // authority, which §4.2 says means this server, and the check below admits it on that basis.
-    BOOL const isNetworkPathReference = [destinationHeader hasPrefix:@"//"];
-
-    if ([destinationHeader hasPrefix:@"/"] && !isNetworkPathReference) {
-        dstRelativePath = WSKUnescapeURLString(destinationHeader);  // No authority: this server, by definition
-    } else {
-        NSString *const absoluteForm = isNetworkPathReference ? [@"http:" stringByAppendingString:destinationHeader] : destinationHeader;
-        NSURL *const destinationURL = [NSURL URLWithString:absoluteForm];
-        NSString *const escapedPath = destinationURL.scheme.length ? CFBridgingRelease(CFURLCopyPath((__bridge CFURLRef)destinationURL)) : nil;  // Not -[NSURL path], which strips a trailing slash
-        dstRelativePath = escapedPath ? WSKUnescapeURLString(escapedPath) : nil;
-
-        // RFC 4918 §9.8.3 / §9.9.4: a destination on ANOTHER server is the 502 case. The authority
-        // used to be discarded and only the path kept, so a COPY or MOVE aimed at any foreign host
-        // was performed locally under a 201 — and MOVE deleted the source too, leaving a client
-        // that believes it relocated a file elsewhere with its source destroyed and the copy on the
-        // server it started from. Containment was never at issue (the write lands inside the
-        // share); honouring what the client actually asked for is.
-        // +responseWithServerError:, not the client-error constructor every other refusal here uses:
-        // 502 is a 5xx and the constructors assert their range in Debug. The status is the RFC's
-        // choice for this case even though the fault is the client's.
-        if ((dstRelativePath.length > 0) && ![self _destinationHost:destinationURL.host isThisServer:hostHeader]) {
-            return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_BadGateway
-                                                     message:@"Destination \"%@\" is on another server", destinationHeader];
-        }
+    BOOL foreign = NO;
+    NSString *const dstRelativePath = [self _localPathForURI:destinationHeader request:request foreign:&foreign];
+    if (foreign) {
+        return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_BadGateway message:@"Destination \"%@\" is on another server", destinationHeader];
     }
 
     if (dstRelativePath.length == 0) {
@@ -1545,14 +1834,13 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
             return preconditionFailure;
         }
 
-        NSString *const overwriteHeader = request.headers[@"Overwrite"];
         BOOL dstIsDirectory = NO;
         // Likewise for the destination: a dangling alias sitting there EXISTS, so Overwrite decides
         // whether it may be replaced. Read as absent it produced 403 from renamex_np's EEXIST with
         // Overwrite: T, and 403 rather than the owed 412 without.
         existing = WSKNamedEntryExistsAtPath(dstAbsolutePath, &dstIsDirectory);
 
-        if (existing && ((isMove && !_HeaderTokenIs(overwriteHeader, @"T")) || (!isMove && _HeaderTokenIs(overwriteHeader, @"F")))) {
+        if (existing && !mayOverwrite) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"Destination \"%@\" already exists", dstRelativePath];
         }
 
@@ -1653,6 +1941,12 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
             return finalFailure;
         }
 
+        NSArray<NSString *> *const writes = isMove ? @[srcAbsolutePath, dstAbsolutePath] : @[dstAbsolutePath];
+        WSKResponse *const lockFailure = [self _davConditionFailure:request path:srcAbsolutePath writes:writes];
+        if (lockFailure) {
+            return lockFailure;
+        }
+
         // Overwriting is only reachable when the precondition check above permitted it (MOVE
         // needs Overwrite:T, COPY needs Overwrite!=F). Build the replacement under a staging
         // name rather than removing the destination first: copying a tree takes as long as the
@@ -1722,6 +2016,10 @@ static WSKResponse *_MethodNotAllowed(WSKRequest *request, NSString *format, ...
 
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden underlyingError:error message:@"Failed replacing \"%@\"", dstRelativePath];
         }
+        if (isMove) {
+            [self _removeLocksAtPath:srcAbsolutePath includeRoot:YES];
+        }
+        [self _removeLocksAtPath:dstAbsolutePath includeRoot:NO];
     }
 
     if (isMove) {
@@ -1821,7 +2119,7 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
             NSDate *lastModified = nil;
             unsigned long long contentLength = 0;
             NSString *entityTag = nil;
-            NSDictionary<NSString *, NSString *> *dead = nil;
+            NSDictionary<NSString *, id> *dead = nil;
             if (isFile) {
                 // Atomic publication may replace the name between any two filesystem calls.
                 // Pin one inode for size, dates, ETag, timestamp seal and stored properties.
@@ -1957,8 +2255,8 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
             // return nil. Note the recorded trap that makes the root a special case —
             // [@"/" lastPathComponent] is @"/", the one input that does not yield a leaf.
             if (properties & kDAVProperty_DisplayName) {
-                NSString *const stored = dead[_DeadPropertyKey(@"DAV:", @"displayname")];
-                NSString *published = stored;
+                NSObject *const stored = dead[displayNameKey];
+                NSString *published = (NSString *)stored;
 
                 if (published == nil) {
                     NSString *const trimmed = [resourcePath hasSuffix:@"/"] ? [resourcePath substringToIndex:(resourcePath.length - 1)] : resourcePath;
@@ -1966,7 +2264,11 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                     published = [leaf isEqualToString:@"/"] ? @"" : leaf;
                 }
 
-                [xmlString appendFormat:@"<D:displayname>%@</D:displayname>", _XMLEscape(published)];
+                if ([stored isKindOfClass:[NSData class]]) {
+                    [xmlString appendString:(NSString *_Nonnull)[[NSString alloc] initWithData:(NSData *)stored encoding:NSUTF8StringEncoding]];
+                } else {
+                    [xmlString appendFormat:@"<D:displayname>%@</D:displayname>", _XMLEscape(published)];
+                }
                 returnedProperties |= kDAVProperty_DisplayName;
             }
 
@@ -1983,12 +2285,20 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                 returnedProperties |= kDAVProperty_SupportedLock;
             }
 
-            // Always EMPTY, and that is not a stub apology — it is the one honest answer available.
-            // performLOCK: stores no lock state whatsoever (see its comment), so no lock is ever
-            // held, so there is nothing to discover. If a real lock table is ever added, this is one
-            // of the two places that must start reporting it.
             if (properties & kDAVProperty_LockDiscovery) {
-                [xmlString appendString:@"<D:lockdiscovery/>"];
+                WSKDAVLock *lock = nil;
+                @synchronized(_locks) {
+                    lock = _locks[_LockKey(metadataPath)];
+                }
+                if (lock.expires <= NSProcessInfo.processInfo.systemUptime) {
+                    lock = nil;
+                }
+                if (lock) {
+                    double const seconds = ceil(MAX(0.0, lock.expires - NSProcessInfo.processInfo.systemUptime));
+                    [xmlString appendFormat:@"<D:lockdiscovery>%@</D:lockdiscovery>", _ActiveLockXML(lock, (NSUInteger)seconds)];
+                } else {
+                    [xmlString appendString:@"<D:lockdiscovery/>"];
+                }
                 returnedProperties |= kDAVProperty_LockDiscovery;
             }
 
@@ -2007,28 +2317,22 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                 }
             }
 
-            if (kind == kDAVPropFind_AllProp) {
-                for (NSString *key in dead) {
-                    if ([key isEqualToString:displayNameKey]) {
-                        continue;
-                    }
-
-                    NSString *const element = _DeadPropertyElement(key);
-
-                    if (element) {
-                        [xmlString appendFormat:@"%@%@%@", [element stringByReplacingOccurrencesOfString:@"/>" withString:@">"], _XMLEscape(dead[key]), [self _closingElementForDeadPropertyKey:key]];
-                    }
+            NSArray<NSString *> *const keys = kind == kDAVPropFind_AllProp ? dead.allKeys : unsupported;
+            for (NSString *key in keys) {
+                if ([key isEqualToString:displayNameKey]) {
+                    continue;
                 }
-            } else {
-                for (NSString *key in unsupported) {
-                    NSString *const value = dead[key];
-                    NSString *const element = _DeadPropertyElement(key);
-
-                    if (value && element) {
-                        [xmlString appendFormat:@"%@%@%@", [element stringByReplacingOccurrencesOfString:@"/>" withString:@">"], _XMLEscape(value), [self _closingElementForDeadPropertyKey:key]];
-                    } else if (element) {
-                        [notFound addObject:key];
-                    }
+                NSString *const element = _DeadPropertyElement(key);
+                if (!element) {
+                    continue;
+                }
+                NSObject *const value = dead[key];
+                if ([value isKindOfClass:[NSData class]]) {
+                    [xmlString appendString:(NSString *_Nonnull)[[NSString alloc] initWithData:(NSData *)value encoding:NSUTF8StringEncoding]];
+                } else if (value) {
+                    [xmlString appendFormat:@"%@%@%@", [element stringByReplacingOccurrencesOfString:@"/>" withString:@">"], _XMLEscape((NSString *)value), [self _closingElementForDeadPropertyKey:key]];
+                } else {
+                    [notFound addObject:key];
                 }
             }
 
@@ -2101,10 +2405,10 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
         return preconditionFailure;
     }
 
-    xmlDocPtr const document = request.data.length ? xmlReadMemory(request.data.bytes, (int)request.data.length, NULL, NULL, kXMLParseOptions) : NULL;
-    xmlNodePtr const rootNode = document ? _XMLChildWithName(document->children, (const xmlChar *)"propertyupdate") : NULL;
+    xmlDocPtr const document = _StrictDAVDocument(request.data);
+    xmlNodePtr const rootNode = document ? xmlDocGetRootElement(document) : NULL;
 
-    if (rootNode == NULL) {
+    if (!_IsDAVElement(rootNode, "propertyupdate")) {
         if (document) {
             xmlFreeDoc(document);
         }
@@ -2142,14 +2446,22 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Setting properties on %@ is not allowed", relativePath];
         }
 
-        WSKResponse *const finalPreconditionFailure = [self _preconditionFailureForRequest:request atPath:absolutePath];
+        WSKResponse *finalPreconditionFailure = [self _preconditionFailureForRequest:request atPath:absolutePath];
+        if (!finalPreconditionFailure) {
+            finalPreconditionFailure = [self _davConditionFailure:request path:absolutePath writes:@[absolutePath]];
+        }
 
         if (finalPreconditionFailure) {
             xmlFreeDoc(document);
             return finalPreconditionFailure;
         }
 
-        NSMutableDictionary<NSString *, NSString *> *const properties = [_DeadPropertiesAtPath(absolutePath) mutableCopy];
+        NSMutableDictionary<NSString *, id> *const properties = [_DeadPropertiesAtPath(absolutePath) mutableCopy];
+        if (!properties) {
+            xmlFreeDoc(document);
+            return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InternalServerError message:@"Could not read stored DAV properties"];
+        }
+        NSUInteger expandedLength = 0;
         BOOL changed = NO;
 
         for (xmlNodePtr instruction = rootNode->children; instruction != NULL; instruction = instruction->next) {
@@ -2157,16 +2469,25 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                 continue;
             }
 
-            BOOL const isSet = !xmlStrcmp(instruction->name, (const xmlChar *)"set");
-            BOOL const isRemove = !xmlStrcmp(instruction->name, (const xmlChar *)"remove");
-
-            if (!isSet && !isRemove) {
-                continue;
+            BOOL const isSet = _IsDAVElement(instruction, "set");
+            if (!isSet && !_IsDAVElement(instruction, "remove")) {
+                continue;  // Ignore foreign extension instructions.
             }
-
-            xmlNodePtr const propNode = _XMLChildWithName(instruction->children, (const xmlChar *)"prop");
-
-            for (xmlNodePtr node = propNode ? propNode->children : NULL; node != NULL; node = node->next) {
+            xmlNodePtr propNode = NULL;
+            for (xmlNodePtr child = instruction->children; child; child = child->next) {
+                if (_IsDAVElement(child, "prop")) {
+                    if (propNode) {
+                        xmlFreeDoc(document);
+                        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Duplicate DAV:prop"];
+                    }
+                    propNode = child;
+                }
+            }
+            if (!propNode) {
+                xmlFreeDoc(document);
+                return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Missing DAV:prop"];
+            }
+            for (xmlNodePtr node = propNode->children; node != NULL; node = node->next) {
                 if (node->type != XML_ELEMENT_NODE) {
                     continue;
                 }
@@ -2199,34 +2520,36 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
 
                 // A live property is computed from the filesystem, so it cannot be stored. RFC 4918
                 // §9.2 wants that reported per-property rather than the request failing as malformed.
-                if ([href isEqualToString:@"DAV:"] &&
-                    ([localName isEqualToString:@"resourcetype"] || [localName isEqualToString:@"creationdate"] ||
-                     [localName isEqualToString:@"getlastmodified"] || [localName isEqualToString:@"getcontentlength"] ||
-                     [localName isEqualToString:@"getetag"] || [localName isEqualToString:@"lockdiscovery"] ||
-                     [localName isEqualToString:@"supportedlock"] || [localName isEqualToString:@"getcontenttype"])) {
-                    // displayname is deliberately ABSENT from this list: RFC 4918 §15.2 says it
-                    // "SHOULD NOT be protected", so it is stored as a dead property like any other and
-                    // the PROPFIND writer prefers a stored value over the derived name.
-                    [refused addObject:_DeadPropertyElement(_DeadPropertyKey(href, localName))];
+                expandedLength += href.length + localName.length;
+                if (expandedLength > kDAVMaxRequestBodyLength) {
+                    xmlFreeDoc(document);
+                    return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_RequestEntityTooLarge message:@"Expanded DAV properties too large"];
+                }
+                DAVProperties const live = _DAVLivePropertyForName(href, localName);
+                if (live && live != kDAVProperty_DisplayName) {
+                    [refused addObject:(NSString *_Nonnull)_DeadPropertyElement(_DeadPropertyKey(href, localName))];
                     continue;
                 }
 
                 NSString *const key = _DeadPropertyKey(href, localName);
 
                 if (isSet) {
-                    xmlChar *const content = xmlNodeGetContent(node);
-                    NSString *const value = content ? [NSString stringWithUTF8String:(const char *)content] : @"";
-
-                    if (content) {
-                        xmlFree(content);
+                    NSObject *const value = _PropertyValue(node);
+                    if (!value) {
+                        xmlFreeDoc(document);
+                        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Invalid DAV property value"];
                     }
-
-                    properties[key] = (value != nil) ? value : @"";
+                    expandedLength += _PropertyValueLength(value);
+                    if (expandedLength > kDAVMaxRequestBodyLength) {
+                        xmlFreeDoc(document);
+                        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_RequestEntityTooLarge message:@"Expanded DAV properties too large"];
+                    }
+                    properties[key] = value;
                 } else {
                     [properties removeObjectForKey:key];
                 }
 
-                [applied addObject:_DeadPropertyElement(key)];
+                [applied addObject:(NSString *_Nonnull)_DeadPropertyElement(key)];
                 changed = YES;
             }
         }
@@ -2316,7 +2639,8 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
 
     DAVProperties properties = 0;
     DAVPropFindKind kind = kDAVPropFind_AllProp;
-    NSMutableArray<NSString *> *const unsupported = [NSMutableArray array];
+    NSMutableOrderedSet<NSString *> *const unsupported = [NSMutableOrderedSet orderedSet];
+    NSUInteger expandedLength = 0;
 
     if (request.data.length) {
         WSKErrorResponse *const tooLarge = _ResponseIfRequestBodyTooLarge(request);
@@ -2348,6 +2672,11 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
                         NSString *const localName = [NSString stringWithUTF8String:(const char *)node->name];
                         NSString *const href = _PropertyNamespaceHref(node);
 
+                        expandedLength += localName.length + href.length;
+                        if (expandedLength > kDAVMaxRequestBodyLength) {
+                            xmlFreeDoc(document);
+                            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_RequestEntityTooLarge message:@"Expanded DAV property names too large"];
+                        }
                         // Validate both halves before classifying, just as PROPPATCH does.
                         // A familiar local name does not make a foreign namespace a DAV property.
                         if (!_PropertyLocalNameIsRepresentable(localName) || !_PropertyNamespaceIsRepresentable(href)) {
@@ -2407,15 +2736,47 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Retrieving properties for \"%@\" is not allowed", relativePath];
     }
 
-    NSArray *items = nil;
-
-    if (isDirectory) {
-        NSError *error = nil;
-        items = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:absolutePath error:&error] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
-
-        if (items == nil) {
-            return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InternalServerError underlyingError:error message:@"Failed listing directory \"%@\"", relativePath];
+    if (request.headers[@"If"]) {
+        WSKResponse *const failure = [self _davConditionFailure:request path:absolutePath writes:@[]];
+        if (failure) {
+            return failure;
         }
+    }
+
+    // Keep the sorted listing bounded even when the directory has more entries than
+    // can fit in a response. Depth zero needs no access to the directory's contents.
+    NSMutableArray<NSString *> *const items = [NSMutableArray array];
+    if (isDirectory && depth == 1) {
+        DIR *const directory = opendir(absolutePath.fileSystemRepresentation);
+        if (!directory) {
+            return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InternalServerError message:@"Failed listing directory"];
+        }
+        for (;;) {
+            errno = 0;
+            struct dirent *const entry = readdir(directory);
+            if (!entry) {
+                int const failure = errno;
+                closedir(directory);
+                if (failure != 0) {
+                    return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InternalServerError message:@"Failed reading directory"];
+                }
+                break;
+            }
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
+                continue;
+            }
+            @autoreleasepool {
+                NSString *const name = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:entry->d_name length:entry->d_namlen];
+                if (name && (_allowHiddenItems || !WSKNameIsHidden(name))) {
+                    if (items.count >= kDAVMaxListingEntries) {
+                        closedir(directory);
+                        return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InsufficientStorage message:@"Too many DAV directory entries"];
+                    }
+                    [items addObject:name];
+                }
+            }
+        }
+        [items sortUsingSelector:@selector(localizedStandardCompare:)];
     }
 
     NSMutableString *const xmlString = [NSMutableString stringWithString:@"<?xml version=\"1.0\" encoding=\"utf-8\" ?>"];
@@ -2428,191 +2789,140 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
     // Class 2 is advertised to Finder alone, so the lock properties are told the same thing OPTIONS
     // and every 405's Allow header are (see _AllowedMethodsForRequest).
     BOOL const lockCapable = _IsMacFinder(request);
-    [self _addPropertyResponseForItem:absolutePath resource:relativePath properties:properties kind:kind unsupported:unsupported lockCapable:lockCapable xmlString:xmlString];
-
-    if (depth == 1) {
-        if (![relativePath hasSuffix:@"/"]) {
-            relativePath = [relativePath stringByAppendingString:@"/"];
-        }
-
-        for (NSString *item in items) {
-            if (_allowHiddenItems || !WSKNameIsHidden(item)) {
-                [self _addPropertyResponseForItem:[absolutePath stringByAppendingPathComponent:item] resource:[relativePath stringByAppendingString:item] properties:properties kind:kind unsupported:unsupported lockCapable:lockCapable xmlString:xmlString];
+    NSArray<NSString *> *const requestedNames = unsupported.array;
+    [self _addPropertyResponseForItem:absolutePath resource:relativePath properties:properties kind:kind unsupported:requestedNames lockCapable:lockCapable xmlString:xmlString];
+    NSMutableData *const responseData = [[xmlString dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    NSData *const end = [@"</D:multistatus>" dataUsingEncoding:NSUTF8StringEncoding];
+    if (![relativePath hasSuffix:@"/"]) {
+        relativePath = [relativePath stringByAppendingString:@"/"];
+    }
+    // Encode one member at a time so the full UTF-16 and UTF-8 copies never coexist.
+    for (NSString *item in items) {
+        @autoreleasepool {
+            [xmlString setString:@""];
+            [self _addPropertyResponseForItem:[absolutePath stringByAppendingPathComponent:item] resource:[relativePath stringByAppendingString:item] properties:properties kind:kind unsupported:requestedNames lockCapable:lockCapable xmlString:xmlString];
+            NSData *const member = [xmlString dataUsingEncoding:NSUTF8StringEncoding];
+            if (responseData.length + member.length + end.length > kDAVMaxListingLength) {
+                return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InsufficientStorage message:@"DAV listing exceeds the response budget"];
             }
+            [responseData appendData:member];
         }
     }
+    [responseData appendData:end];
 
-    [xmlString appendString:@"</D:multistatus>"];
-
-    WSKDataResponse *const response = [WSKDataResponse responseWithData:(NSData *)[xmlString dataUsingEncoding:NSUTF8StringEncoding]
-                                                            contentType:@"application/xml; charset=\"utf-8\""];
+    WSKDataResponse *const response = [WSKDataResponse responseWithData:responseData contentType:@"application/xml; charset=\"utf-8\""];
     response.statusCode = kWSKHTTPStatusCode_MultiStatus;
     return response;
 }
 
+// Finder uses short, exclusive write locks on existing resources. A bodyless
+// LOCK refreshes a live token. No client can edit through someone else's lock.
 - (WSKResponse *)performLOCK:(WSKDataRequest *)request {
-    // ⚠️ THIS DOES NOT LOCK ANYTHING, and the name is the only thing about it that says otherwise.
-    // It mints a token, returns a well-formed lockdiscovery document, and stores NO state: there is
-    // no lock table, no timeout, no reaping, and the "If:" header is not parsed anywhere in this
-    // file. A second client is neither blocked nor told about the first.
-    //
-    // It exists solely because macOS Finder refuses to write to a share that does not advertise
-    // class 2, which is also why OPTIONS answers "1, 2" for Finder alone. Deliberately not made
-    // real: locking exists to stop concurrent writers losing each other's updates, the deployments
-    // here are single-user, and the same protection is now available statelessly through If-Match
-    // and If-Unmodified-Since — which every client can use, not only ones that lock. Real class 2
-    // would need the "If:" header grammar (tagged and untagged lists, Not, tokens versus ETags),
-    // which is a parser, and parsers have been by far the richest source of defects in this
-    // codebase; plus long-lived lock state, which is the accumulation hazard the design priorities
-    // single out. If a genuinely concurrent client ever matters, the cheap version is an in-memory
-    // path -> token map enforced on the destructive verbs, accepting only "If: (<token>)".
     if (!_IsMacFinder(request)) {
         return _MethodNotAllowed(request, @"LOCK method only allowed for Mac Finder");
     }
-
-    // The Host header is required because it is interpolated into the <D:lockroot>
-    // href below, and -stringByAppendingString: raises NSInvalidArgumentException on a
-    // nil argument. Uncaught, that terminates the whole server process — the same
-    // one-request kill already fixed for COPY/MOVE, which this method missed. Host is
-    // mandatory in HTTP/1.1 but nothing else here enforces it.
-    NSString *const hostHeader = request.headers[@"Host"];
-
-    if (hostHeader.length == 0) {
+    NSString *const host = request.headers[@"Host"];
+    if (!host.length) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Missing 'Host' header"];
     }
-
-    NSString *const relativePath = request.path;
-    NSString *absolutePath = nil;  // Bound below to the resolver's answer; the unresolved spelling was a dead store here, and the resolved path is the only one any rule may consult anyway.
-    BOOL isDirectory = NO;
-
-    // Locking neither reads nor writes content, but the resolved location is checked here
-    // — before the item is stat'ed — so that no path-handling entry point is left without
-    // one, and so the 404-vs-403 answer is not an existence oracle outside the share.
-    BOOL isHidden = NO;
-    NSString *const resolvedPath = [self _resolvedPathForRelativePath:relativePath hidden:&isHidden];
-
-    if (resolvedPath == nil) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Locking \"%@\" is not allowed", relativePath];
-    }
-
-    absolutePath = resolvedPath;
-
-    if (![[NSFileManager defaultManager] fileExistsAtPath:absolutePath isDirectory:&isDirectory]) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_NotFound message:@"\"%@\" does not exist", relativePath];
-    }
-
-    NSString *const depthHeader = request.headers[@"Depth"];
-    NSString *const timeoutHeader = request.headers[@"Timeout"];
-    NSString *scope = nil;
-    NSString *type = nil;
-    NSString *owner = nil;
-    NSString *token = nil;
     WSKErrorResponse *const tooLarge = _ResponseIfRequestBodyTooLarge(request);
-
     if (tooLarge) {
         return tooLarge;
     }
 
-    BOOL success = YES;
-    xmlDocPtr const document = xmlReadMemory(request.data.bytes, (int)request.data.length, NULL, NULL, kXMLParseOptions);
-
-    if (document) {
-        xmlNodePtr node = _XMLChildWithName(document->children, (const xmlChar *)"lockinfo");
-
-        if (node) {
-            xmlNodePtr scopeNode = _XMLChildWithName(node->children, (const xmlChar *)"lockscope");
-
-            if (scopeNode && scopeNode->children && scopeNode->children->name) {
-                scope = [NSString stringWithUTF8String:(const char *)scopeNode->children->name];
+    BOOL const refresh = request.data.length == 0;
+    WSKDAVLock *const lock = [WSKDAVLock new];
+    if (!refresh) {
+        xmlDocPtr const document = _StrictDAVDocument(request.data);
+        xmlNodePtr const root = document ? xmlDocGetRootElement(document) : NULL;
+        if (!_IsDAVElement(root, "lockinfo")) {
+            if (document) {
+                xmlFreeDoc(document);
             }
-
-            xmlNodePtr typeNode = _XMLChildWithName(node->children, (const xmlChar *)"locktype");
-
-            if (typeNode && typeNode->children && typeNode->children->name) {
-                type = [NSString stringWithUTF8String:(const char *)typeNode->children->name];
-            }
-
-            xmlNodePtr ownerNode = _XMLChildWithName(node->children, (const xmlChar *)"owner");
-
-            if (ownerNode) {
-                ownerNode = _XMLChildWithName(ownerNode->children, (const xmlChar *)"href");
-
-                if (ownerNode && ownerNode->children && ownerNode->children->content) {
-                    owner = [NSString stringWithUTF8String:(const char *)ownerNode->children->content];
-                }
-            }
-        } else {
-            success = NO;
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Invalid DAV lock description"];
         }
-
+        xmlNodePtr const scope = _XMLChildWithName(root->children, (const xmlChar *)"lockscope");
+        xmlNodePtr const type = _XMLChildWithName(root->children, (const xmlChar *)"locktype");
+        BOOL const supported = _IsDAVElement(scope, "lockscope") && _IsDAVElement(xmlFirstElementChild(scope), "exclusive") &&
+                               _IsDAVElement(type, "locktype") && _IsDAVElement(xmlFirstElementChild(type), "write") &&
+                               [request.headers[@"Depth"] isEqualToString:@"0"];
+        xmlNodePtr const owner = _XMLChildWithName(root->children, (const xmlChar *)"owner");
+        if (_IsDAVElement(owner, "owner") && _IsDAVElement(xmlFirstElementChild(owner), "href")) {
+            xmlChar *const href = xmlNodeGetContent(xmlFirstElementChild(owner));
+            if (href) {
+                lock.owner = [NSString stringWithUTF8String:(const char *)href];
+                xmlFree(href);
+            }
+        }
         xmlFreeDoc(document);
-    } else {
-        success = NO;
-    }
-
-    if (!success) {
-        NSString *string = [[NSString alloc] initWithData:request.data encoding:NSUTF8StringEncoding];
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Invalid DAV properties:\n%@", string];
-    }
-
-    if (![scope isEqualToString:@"exclusive"] || ![type isEqualToString:@"write"] || ![depthHeader isEqualToString:@"0"]) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Locking request \"%@/%@/%@\" for \"%@\" is not allowed", scope, type, depthHeader, relativePath];
-    }
-
-    if (isHidden || (!isDirectory && ![self _checkFileExtensionForName:[relativePath lastPathComponent] resolvedName:[absolutePath lastPathComponent]])) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Locking \"%@\" is not allowed", relativePath];
-    }
-
+        if (!supported || lock.owner.length > 4096) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Unsupported DAV lock"];
+        }
+        lock.token = [@"urn:uuid:" stringByAppendingString:NSUUID.UUID.UUIDString];
 #ifdef __WEBSERVERKIT_ENABLE_TESTING__
-    NSString *const lockTokenHeader = request.headers[@"X-WebServerKit-LockToken"];
-
-    if (lockTokenHeader) {
-        token = lockTokenHeader;
-    }
-
+        NSString *const testToken = request.headers[@"X-WebServerKit-LockToken"];
+        if (testToken) {
+            lock.token = testToken;
+        }
 #endif
-
-    if (!token) {
-        CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
-        CFStringRef string = CFUUIDCreateString(kCFAllocatorDefault, uuid);
-        token = [NSString stringWithFormat:@"urn:uuid:%@", (__bridge NSString *)string];
-        CFRelease(string);
-        CFRelease(uuid);
+        lock.root = [NSString stringWithFormat:@"http://%@/%@", host, request.path];
     }
 
-    NSMutableString *const xmlString = [NSMutableString stringWithString:@"<?xml version=\"1.0\" encoding=\"utf-8\" ?>"];
-    [xmlString appendString:@"<D:prop xmlns:D=\"DAV:\">\n"];
-    [xmlString appendString:@"<D:lockdiscovery>\n<D:activelock>\n"];
-    [xmlString appendFormat:@"<D:locktype><D:%@/></D:locktype>\n", type];
-    [xmlString appendFormat:@"<D:lockscope><D:%@/></D:lockscope>\n", scope];
-    [xmlString appendFormat:@"<D:depth>%@</D:depth>\n", depthHeader];
-
-    if (owner) {
-        [xmlString appendFormat:@"<D:owner><D:href>%@</D:href></D:owner>\n", _XMLEscape(owner)];
+    NSString *const timeout = request.headers[@"Timeout"];
+    NSUInteger seconds = kDAVMaxLockSeconds;
+    if ([timeout.lowercaseString hasPrefix:@"second-"]) {
+        NSInteger const requested = [timeout substringFromIndex:7].integerValue;
+        if (requested > 0 && requested < kDAVMaxLockSeconds) {
+            seconds = (NSUInteger)requested;
+        }
     }
 
-    if (timeoutHeader) {
-        [xmlString appendFormat:@"<D:timeout>%@</D:timeout>\n", _XMLEscape(timeoutHeader)];
+    @synchronized(_resourceMutationLock) {
+        BOOL hidden = NO;
+        BOOL directory = NO;
+        NSString *const path = [self _resolvedPathForRelativePath:request.path hidden:&hidden];
+        if (!path || hidden) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Locking is not allowed"];
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&directory]) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_NotFound message:@"Lock target does not exist"];
+        }
+        if (!directory && ![self _checkFileExtensionForName:request.path.lastPathComponent resolvedName:path.lastPathComponent]) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Locking is not allowed"];
+        }
+        WSKResponse *failure = [self _preconditionFailureForRequest:request atPath:path];
+        if (!failure) {
+            failure = [self _davConditionFailure:request path:path writes:@[path]];
+        }
+        if (failure) {
+            return failure;
+        }
+        NSString *const key = _LockKey(path);
+        NSDictionary<NSString *, WSKDAVLock *> *const active = [self _activeLocks];
+        WSKDAVLock *const previous = active[key];
+        if (refresh) {
+            if (!previous || !request.headers[@"If"]) {
+                return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_PreconditionFailed message:@"No lock to refresh"];
+            }
+            lock.token = previous.token;
+            lock.owner = previous.owner;
+            lock.root = previous.root;
+        } else if (previous) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Locked message:@"Already locked"];
+        } else if (active.count >= kDAVMaxLocks) {
+            return [WSKErrorResponse responseWithServerError:kWSKHTTPStatusCode_InsufficientStorage message:@"Too many active locks"];
+        }
+        lock.expires = NSProcessInfo.processInfo.systemUptime + (NSTimeInterval)seconds;
+        @synchronized(_locks) {
+            _locks[key] = lock;
+        }
     }
 
-    // Escaped like every other interpolated value here: the token is server-generated in
-    // production, but the testing-only header above lets a client supply it verbatim.
-    [xmlString appendFormat:@"<D:locktoken><D:href>%@</D:href></D:locktoken>\n", _XMLEscape(token)];
-    // -stringWithFormat: renders a nil argument as "(null)" rather than raising, so this
-    // stays safe even if the Host guard above is ever moved or removed.
-    NSString *const lockroot = [NSString stringWithFormat:@"http://%@/%@", hostHeader, relativePath];
-    [xmlString appendFormat:@"<D:lockroot><D:href>%@</D:href></D:lockroot>\n", _XMLEscape(lockroot)];
-    [xmlString appendString:@"</D:activelock>\n</D:lockdiscovery>\n"];
-    [xmlString appendString:@"</D:prop>"];
-
-    [self logVerbose:@"WebDAV pretending to lock \"%@\"", relativePath];
-    WSKDataResponse *const response = [WSKDataResponse responseWithData:(NSData *)[xmlString dataUsingEncoding:NSUTF8StringEncoding]
-                                                            contentType:@"application/xml; charset=\"utf-8\""];
-    // RFC 4918 §9.10: a LOCK that creates a new lock MUST return the token in a Lock-Token
-    // response header (as a Coded-URL), not only inside the lockdiscovery body. Finder reads
-    // the body — the recorded traces predate this header, and both spellings were re-driven
-    // through them when it was added — but a conforming client is entitled to the header.
-    [response setValue:[NSString stringWithFormat:@"<%@>", token] forAdditionalHeader:@"Lock-Token"];
+    NSString *const xml = [NSString stringWithFormat:@"<?xml version=\"1.0\" encoding=\"utf-8\" ?><D:prop xmlns:D=\"DAV:\">\n<D:lockdiscovery>\n%@</D:lockdiscovery>\n</D:prop>", _ActiveLockXML(lock, seconds)];
+    WSKDataResponse *const response = [WSKDataResponse responseWithData:(NSData *)[xml dataUsingEncoding:NSUTF8StringEncoding] contentType:@"application/xml; charset=\"utf-8\""];
+    if (!refresh) {
+        [response setValue:[NSString stringWithFormat:@"<%@>", lock.token] forAdditionalHeader:@"Lock-Token"];
+    }
     return response;
 }
 
@@ -2620,37 +2930,36 @@ static NSString *_DAVResourceHref(NSString *resourcePath) {
     if (!_IsMacFinder(request)) {
         return _MethodNotAllowed(request, @"UNLOCK method only allowed for Mac Finder");
     }
-
-    NSString *const relativePath = request.path;
-    NSString *absolutePath = nil;  // Bound below to the resolver's answer; the unresolved spelling was a dead store here, and the resolved path is the only one any rule may consult anyway.
-    BOOL isDirectory = NO;
-
-    // As in -performLOCK:, checked so that no path-handling entry point lacks one, and
-    // ahead of the stat so the 404-vs-403 answer reveals nothing outside the share.
-    BOOL isHidden = NO;
-    NSString *const resolvedPath = [self _resolvedPathForRelativePath:relativePath hidden:&isHidden];
-
-    if (resolvedPath == nil) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Unlocking \"%@\" is not allowed", relativePath];
-    }
-
-    absolutePath = resolvedPath;
-
-    if (![[NSFileManager defaultManager] fileExistsAtPath:absolutePath isDirectory:&isDirectory]) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_NotFound message:@"\"%@\" does not exist", relativePath];
-    }
-
-    NSString *const tokenHeader = request.headers[@"Lock-Token"];
-
-    if (!tokenHeader.length) {
+    NSString *const token = request.headers[@"Lock-Token"];
+    if (!token.length) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_BadRequest message:@"Missing 'Lock-Token' header"];
     }
-
-    if (isHidden || (!isDirectory && ![self _checkFileExtensionForName:[relativePath lastPathComponent] resolvedName:[absolutePath lastPathComponent]])) {
-        return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Unlocking \"%@\" is not allowed", relativePath];
+    @synchronized(_resourceMutationLock) {
+        BOOL hidden = NO;
+        BOOL directory = NO;
+        NSString *const path = [self _resolvedPathForRelativePath:request.path hidden:&hidden];
+        if (!path || hidden) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Unlocking is not allowed"];
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&directory]) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_NotFound message:@"Unlock target does not exist"];
+        }
+        if (!directory && ![self _checkFileExtensionForName:request.path.lastPathComponent resolvedName:path.lastPathComponent]) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Unlocking is not allowed"];
+        }
+        NSString *const key = _LockKey(path);
+        WSKDAVLock *const lock = [self _activeLocks][key];
+        if (!lock || ![token isEqualToString:[NSString stringWithFormat:@"<%@>", lock.token]]) {
+            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Conflict message:@"Lock token does not match"];
+        }
+        WSKResponse *const failure = [self _davConditionFailure:request path:path writes:@[]];
+        if (failure) {
+            return failure;
+        }
+        @synchronized(_locks) {
+            [_locks removeObjectForKey:key];
+        }
     }
-
-    [self logVerbose:@"WebDAV pretending to unlock \"%@\"", relativePath];
     return [WSKResponse responseWithStatusCode:kWSKHTTPStatusCode_NoContent];
 }
 

@@ -43,12 +43,8 @@ NSString *WSKEntityTagForFileInfo(const struct stat *info) {
 
 // "*" matches any existing representation. Otherwise the list is compared entry by entry.
 // If-Match requires the STRONG comparison (RFC 9110 §13.1.1), where a "W/" tag can never match;
-// WebDAV If-None-Match uses the weak one, stripping the prefix from the client's side against
-// a strong file tag. Selected gzip tags are weak and cannot satisfy this helper's strong check;
-// read-side If-None-Match uses the connection's comparison, which strips BOTH prefixes.
-// Hoisted here from the WebDAV write-verb preconditions
-// when the connection's read verbs gained the same evaluation, so both sides judge the tag a
-// GET hands out by one rule.
+// Weak comparison strips either weak prefix. The strong comparison rejects both.
+// Commas within an opaque tag are data. There is no backslash escape in an entity-tag.
 BOOL WSKEntityTagMatchesList(BOOL resourceExists, NSString *currentTag, NSString *list, BOOL strong) {
     NSString *const trimmed = [list stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 
@@ -60,26 +56,27 @@ BOOL WSKEntityTagMatchesList(BOOL resourceExists, NSString *currentTag, NSString
         return resourceExists;
     }
 
-    if (currentTag == nil) {
+    if (!resourceExists || !currentTag || (strong && [currentTag hasPrefix:@"W/"])) {
         return NO;
     }
-
-    for (NSString *candidate in [trimmed componentsSeparatedByString:@","]) {
-        NSString *value = [candidate stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-
-        if ([value hasPrefix:@"W/"]) {
-            if (strong) {
-                continue;
+    NSString *const target = [currentTag hasPrefix:@"W/"] ? [currentTag substringFromIndex:2] : currentTag;
+    BOOL quoted = NO;
+    NSUInteger start = 0;
+    for (NSUInteger index = 0; index <= trimmed.length; ++index) {
+        unichar const ch = index < trimmed.length ? [trimmed characterAtIndex:index] : ',';
+        if (ch == '"') {
+            quoted = !quoted;
+        } else if (ch == ',' && !quoted) {
+            NSString *value = [[trimmed substringWithRange:NSMakeRange(start, index - start)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            start = index + 1;
+            if (!strong && [value hasPrefix:@"W/"]) {
+                value = [value substringFromIndex:2];
             }
-
-            value = [value substringFromIndex:2];
-        }
-
-        if ([value isEqualToString:currentTag]) {
-            return YES;
+            if (value.length >= 2 && [value hasPrefix:@"\""] && [value hasSuffix:@"\""] && [value isEqualToString:target]) {
+                return YES;
+            }
         }
     }
-
     return NO;
 }
 

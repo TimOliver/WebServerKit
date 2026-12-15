@@ -110,6 +110,41 @@ static NSString *_JavaScriptStringLiteral(NSString *string) {
     return [literal stringByReplacingOccurrencesOfString:@"<" withString:@"\\u003c"];
 }
 
+// Require an explicit positive preference for this long-lived response. A
+// wildcard or text inside a quoted parameter cannot opt in to a stream.
+static BOOL _AcceptsEventStream(NSString *accept) {
+    if (!accept.length) return NO;
+    NSCharacterSet *const whitespace = NSCharacterSet.whitespaceCharacterSet;
+    BOOL quoted = NO, mediaType = YES, matches = NO, weighted = NO;
+    NSUInteger start = 0;
+    for (NSUInteger index = 0; index <= accept.length; ++index) {
+        unichar const c = index == accept.length ? ',' : [accept characterAtIndex:index];
+        if (quoted && c == '\\') {
+            ++index;
+            continue;
+        }
+        if (c == '"') quoted = !quoted;
+        if (quoted || (c != ';' && c != ',')) continue;
+        NSString *const token = [[accept substringWithRange:NSMakeRange(start, index - start)] stringByTrimmingCharactersInSet:whitespace];
+        if (mediaType) {
+            matches = [token caseInsensitiveCompare:@"text/event-stream"] == NSOrderedSame;
+            weighted = NO;
+        } else if (matches) {
+            NSRange const equals = [token rangeOfString:@"="];
+            NSString *const name = equals.location == NSNotFound ? token : [[token substringToIndex:equals.location] stringByTrimmingCharactersInSet:whitespace];
+            if ([name caseInsensitiveCompare:@"q"] == NSOrderedSame) {
+                NSString *const value = equals.location == NSNotFound ? @"" : [[token substringFromIndex:NSMaxRange(equals)] stringByTrimmingCharactersInSet:whitespace];
+                matches = !weighted && [value rangeOfString:@"^(0([.][0-9]{0,3})?|1([.]0{0,3})?)$" options:NSRegularExpressionSearch].location != NSNotFound && value.doubleValue > 0;
+                weighted = YES;
+            }
+        }
+        if (c == ',' && matches) return YES;
+        mediaType = c == ',';
+        start = index + 1;
+    }
+    return NO;
+}
+
 // An SSE stream never ends by itself: it pins one of WSKWebServer's 128 connection
 // slots for as long as the browser keeps it open, and the 15s heartbeat keeps the
 // connection idle timeout from ever reaping it. Unbounded, a handful of "GET /events"
@@ -402,9 +437,6 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
                 if (![path isEqualToString:@"/uploads"] && ![path hasPrefix:@"/uploads/"]) {
                     return nil;
                 }
-                if (![@[@"POST", @"PATCH", @"HEAD", @"GET", @"DELETE", @"OPTIONS"] containsObject:method]) {
-                    return nil;
-                }
                 return [[WSKResumableFileRequest alloc] initWithMethod:method url:URL headers:headers path:path query:query];
             }
             processBlock:^WSKResponse *(WSKRequest *request) {
@@ -493,7 +525,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
                     NSString *const fetchMode = request.headers[@"Sec-Fetch-Mode"];
                     NSString *const fetchSite = request.headers[@"Sec-Fetch-Site"];
 
-                    if (([accept rangeOfString:@"text/event-stream" options:NSCaseInsensitiveSearch].location == NSNotFound) ||
+                    if (!_AcceptsEventStream(accept) ||
                         (fetchDest.length && ([fetchDest caseInsensitiveCompare:@"empty"] != NSOrderedSame)) ||
                         (fetchMode.length && ([fetchMode caseInsensitiveCompare:@"cors"] != NSOrderedSame)) ||
                         (fetchSite.length && ([fetchSite caseInsensitiveCompare:@"same-origin"] != NSOrderedSame))) {
@@ -1363,66 +1395,29 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     return response;
 }
 
-// Extract the host[:port] authority from an Origin ("scheme://host:port") or a
-// Referer ("scheme://host:port/path…") header value; nil for an opaque/"null" origin.
-static NSString *_OriginAuthority(NSString *value) {
-    if (value.length == 0) {
-        return nil;
+// Reject cross-origin writes before any multipart or PATCH body is spooled.
+// Keep the handler checks too, including for callers that invoke them directly.
+- (WSKResponse *)preflightRequest:(WSKRequest *)request {
+    WSKResponse *const rejected = [super preflightRequest:request];
+    if (rejected) return rejected;
+    BOOL const resumable = [request isKindOfClass:WSKResumableFileRequest.class];
+    BOOL const mutation = [request.method isEqualToString:@"POST"] && [@[@"/upload", @"/move", @"/delete", @"/create"] containsObject:request.path.lowercaseString];
+    BOOL const events = [request.method isEqualToString:@"GET"] && [request.path caseInsensitiveCompare:@"/events"] == NSOrderedSame;
+    if (resumable || mutation || events) {
+        WSKResponse *const crossOrigin = [self _rejectIfCrossOrigin:request];
+        if (crossOrigin) return crossOrigin;
     }
-
-    // NSLiteralSearch on both, so this parse says what it means: the default search honours
-    // composed character sequences, and a combining mark straight after a separator would hide
-    // it (the shape that made WSKNormalizePath keep a ".."). MEASURED not to be reachable here —
-    // CFHTTPMessage decodes header values as Latin-1, so the UTF-8 bytes of a combining mark
-    // arrive as two ordinary characters and no composed sequence can form in a header value.
-    // Kept because this function must not depend on that decoding staying as it is; a test
-    // asserting a behaviour change was written, passed against the unfixed code, and deleted.
-    NSRange const scheme = [value rangeOfString:@"://" options:NSLiteralSearch];
-    if (scheme.location == NSNotFound) {
-        return nil;
-    }
-
-    NSString *authority = [value substringFromIndex:(scheme.location + 3)];
-    NSRange slash = [authority rangeOfString:@"/" options:NSLiteralSearch];
-    if (slash.location != NSNotFound) {
-        authority = [authority substringToIndex:slash.location];
-    }
-
-    return authority;
+    return resumable ? [WSKResumableUploadStore preflightRequest:request] : nil;
 }
 
-// Defends the state-changing endpoints (/upload, /move, /delete, /create) against
-// browser-driven CSRF: a malicious LAN web page can auto-POST a "simple" form to them
-// and the browser attaches any credentials cached for this origin. A cross-origin
-// browser request always carries an Origin whose authority differs from ours (POST
-// always sends Origin), so reject those. Requests with no Origin/Referer at all — a
-// non-browser client such as curl or a native app — are allowed: they cannot be a
-// confused deputy. Returns a 403 response to reject, or nil to allow.
-//
-// Comparing against the client-supplied Host is only meaningful because the connection
-// layer has already validated it against an allow-list (see -_rejectIfHostNotAllowed). On
-// its own this check compares two attacker-controlled values and a DNS-rebound page passes
-// it trivially, so the two belong together.
+// Browser POSTs carry Origin. Only use Referer when Origin is absent. Native
+// clients can omit both. Host validation runs independently in the connection.
 - (WSKResponse *)_rejectIfCrossOrigin:(WSKRequest *)request {
     NSString *const originHeader = request.headers[@"Origin"];
-    NSString *const host = request.headers[@"Host"];
-    NSString *authority = _OriginAuthority(originHeader);
-
-    if (authority == nil) {
-        if (originHeader.length) {
-            return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Cross-origin request rejected"];  // Explicit but opaque Origin ("null")
-        }
-
-        authority = _OriginAuthority(request.headers[@"Referer"]);  // Fall back to Referer when Origin is absent
-    }
-
-    // Compare case-insensitively: host names are, so a mixed-case Bonjour name
-    // ("http://MyMac.local:8080" against a "mymac.local:8080" Host) is the same origin
-    // and must not be refused.
-    if (authority && ((host.length == 0) || ([authority caseInsensitiveCompare:host] != NSOrderedSame))) {
+    NSString *const origin = originHeader ? originHeader : request.headers[@"Referer"];
+    if (origin && ![self acceptsOrigin:origin forRequest:request]) {
         return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Cross-origin request rejected"];
     }
-
     return nil;
 }
 
