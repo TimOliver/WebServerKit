@@ -44,8 +44,8 @@ let package = Package(
     products: [
         // Everything, matching the WebServerKit framework.
         .library(name: "WebServerKit", targets: ["WebServerKit", "WebServerKitDAV", "WebServerKitUploader"]),
-        // The individual pieces, matching the CocoaPods subspecs, for anyone who does not
-        // want to link libxml2 or ship the uploader's web assets.
+        // The individual pieces, for anyone who does not want to link libxml2 or ship the
+        // uploader's web assets.
         .library(name: "WebServerKitCore", targets: ["WebServerKit"]),
         .library(name: "WebServerKitDAV", targets: ["WebServerKitDAV"]),
         .library(name: "WebServerKitUploader", targets: ["WebServerKitUploader"])
@@ -87,7 +87,7 @@ let package = Package(
             // A hand-written module.modulemap lives here because the public headers sit next
             // to WSKWebUploader.bundle, and SwiftPM rejects an umbrella header that has
             // sibling directories. Mapping them from include/ keeps the bundle where the
-            // Xcode project and the podspec already expect it.
+            // Xcode project already expects it.
             publicHeadersPath: "include",
             cSettings: coreFromSibling
         ),

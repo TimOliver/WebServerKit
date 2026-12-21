@@ -211,8 +211,8 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
         // SwiftPM copies the web assets into the package's own resource bundle rather than
         // into the consumer's main bundle, and for a statically linked target
         // +bundleForClass: returns the main bundle — so the generated accessor is the only
-        // thing that finds them there. Every other distribution (the framework, CocoaPods)
-        // keeps the bundle alongside the class.
+        // thing that finds them there. Every other distribution (the framework, or the sources
+        // added by hand) keeps the bundle alongside the class.
 #ifdef SWIFT_PACKAGE
         NSBundle *const ownerBundle = SWIFTPM_MODULE_BUNDLE;
 #else
