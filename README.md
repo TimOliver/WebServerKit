@@ -1,15 +1,15 @@
-___In January 2023, [GCDWebServer](https://github.com/swisspol/GCDWebServer) was archived by its author. Since I was planning to eventually use this library in my own side projects, I've decided to fork WSKWebServer and continue development of it under a new name. I plan to slowly add updates to this repo as I get the time. -Tim___
+___In January 2023, [GCDWebServer](https://github.com/swisspol/GCDWebServer) was archived by its author. Since I was planning to eventually use this library in my own side projects, I've decided to fork it and continue development of it under the name WebServerKit. I plan to slowly add updates to this repo as I get the time. -Tim___
 
 Overview
 ========
 
-[![Build Status](https://travis-ci.org/swisspol/GCDWebServer.svg?branch=master)](https://travis-ci.org/swisspol/GCDWebServer)
-[![Version](http://cocoapod-badges.herokuapp.com/v/WSKWebServer/badge.png)](https://cocoapods.org/pods/WSKWebServer)
-[![Platform](http://cocoapod-badges.herokuapp.com/p/WSKWebServer/badge.png)](https://github.com/swisspol/GCDWebServer)
-[![License](http://img.shields.io/cocoapods/l/WSKWebServer.svg)](LICENSE)
+[![CI](https://github.com/TimOliver/WebServerKit/actions/workflows/ci.yml/badge.svg)](https://github.com/TimOliver/WebServerKit/actions/workflows/ci.yml)
+[![SPM compatible](https://img.shields.io/badge/SPM-compatible-orange.svg?style=flat)](https://swift.org/package-manager/)
+![Platform](https://img.shields.io/badge/platform-iOS%20%7C%20macOS%20%7C%20tvOS-lightgrey.svg?style=flat)
+[![License](https://img.shields.io/badge/license-BSD-blue.svg?style=flat)](LICENSE)
 
-WSKWebServer is a modern and lightweight GCD based HTTP 1.1 server designed to be embedded in iOS, macOS & tvOS apps. It was written from scratch with the following goals in mind:
-* Elegant and easy to use architecture with only 4 core classes: server, connection, request and response (see "Understanding WSKWebServer's Architecture" below)
+WebServerKit is a modern and lightweight GCD based HTTP 1.1 server designed to be embedded in iOS, macOS & tvOS apps. It was written from scratch with the following goals in mind:
+* Elegant and easy to use architecture with only 4 core classes: server, connection, request and response (see "Understanding WebServerKit's Architecture" below)
 * Well designed API with fully documented headers for easy integration and customization
 * Entirely built with an event-driven design using [Grand Central Dispatch](http://en.wikipedia.org/wiki/Grand_Central_Dispatch) for best performance and concurrency
 * No dependencies on third-party source code
@@ -30,8 +30,8 @@ Extra built-in features:
 * NAT port mapping (IPv4 only)
 
 Included extensions:
-* [WSKWebUploader](WSKWebUploader/WSKWebUploader.h): subclass of ```WSKWebServer``` that implements an interface for uploading and downloading files using a web browser
-* [WSKWebDAVServer](WSKWebDAVServer/WSKWebDAVServer.h): subclass of ```WSKWebServer``` that implements a class 1 [WebDAV](https://en.wikipedia.org/wiki/WebDAV) server (with partial class 2 support for macOS Finder)
+* [WSKWebUploader](Sources/WebServerKitUploader/WSKWebUploader.h): subclass of ```WSKWebServer``` that implements an interface for uploading and downloading files using a web browser
+* [WSKWebDAVServer](Sources/WebServerKitDAV/WSKWebDAVServer.h): subclass of ```WSKWebServer``` that implements a class 1 [WebDAV](https://en.wikipedia.org/wiki/WebDAV) server (with partial class 2 support for macOS Finder)
 
 What's not supported (but not really required from an embedded HTTP server):
 * HTTPS
@@ -40,56 +40,57 @@ Requirements:
 * macOS 12.0 or later (x86_64, arm64)
 * iOS 15.0 or later (arm64)
 * tvOS 15.0 or later (arm64)
-* ARC memory management only (if you need MRC support use WSKWebServer 3.1 or earlier)
+* ARC memory management only (if you need MRC support, use GCDWebServer 3.1 or earlier)
 
 Getting Started
 ===============
 
-Download or check out the [latest release](https://github.com/swisspol/GCDWebServer/releases) of WSKWebServer then add the entire "WSKWebServer" subfolder to your Xcode project. If you intend to use one of the extensions like WSKWebDAVServer or WSKWebUploader, add these subfolders as well. Finally link to `libz` (via Target > Build Phases > Link Binary With Libraries) and add `$(SDKROOT)/usr/include/libxml2` to your header search paths (via Target > Build Settings > HEADER_SEARCH_PATHS).
+### Swift Package Manager
 
-Alternatively, add it with the [Swift Package Manager](https://swift.org/package-manager/) by pointing Xcode at this repository, or by adding it to your `Package.swift`:
+In Xcode, choose **File > Add Package Dependencies…** and enter:
+
+```
+https://github.com/TimOliver/WebServerKit.git
+```
+
+Or add it to your `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/TimOliver/WebServerKit.git", from: "4.0.0")
+dependencies: [
+    .package(url: "https://github.com/TimOliver/WebServerKit.git", from: "4.0.0")
+]
 ```
 
-The `WebServerKit` product provides everything. If you would rather not link libxml2 or ship the uploader's web assets, depend on `WebServerKitCore`, `WebServerKitDAV` or `WebServerKitUploader` individually — they mirror the CocoaPods subspecs.
+The `WebServerKit` product provides everything. If you would rather not link libxml2 or ship the uploader's web assets, depend on `WebServerKitCore`, `WebServerKitDAV` or `WebServerKitUploader` individually.
 
-Or install using [CocoaPods](http://cocoapods.org/) by simply adding this line to your Podfile:
+Then import it with `import WebServerKit` in Swift, or `@import WebServerKit;` in Objective-C. The uploader and WebDAV server are in their own modules, `WebServerKitUploader` and `WebServerKitDAV`.
+
+### Carthage
+
+Add this line to your Cartfile:
 ```
-pod "WSKWebServer", "~> 3.0"
-```
-If you want to use WSKWebUploader, use this line instead:
-```
-pod "WSKWebServer/WebUploader", "~> 3.0"
-```
-Or this line for WSKWebDAVServer:
-```
-pod "WSKWebServer/WebDAV", "~> 3.0"
+github "TimOliver/WebServerKit" ~> 4.0
 ```
 
-And finally run `$ pod install`.
+Then run `carthage update` and add the generated framework to your Xcode project (see the [Carthage instructions](https://github.com/Carthage/Carthage#adding-frameworks-to-an-application)).
 
-You can also use [Carthage](https://github.com/Carthage/Carthage) by adding this line to your Cartfile (3.2.5 is the first release with Carthage support):
-```
-github "swisspol/GCDWebServer" ~> 3.2.5
-```
+### Manual Installation
 
-Then run `$ carthage update` and add the generated frameworks to your Xcode projects (see [Carthage instructions](https://github.com/Carthage/Carthage#adding-frameworks-to-an-application)).
+Download or check out the [latest release](https://github.com/TimOliver/WebServerKit/releases), then add the `Sources/WebServerKit` folder to your Xcode project. If you intend to use WSKWebDAVServer or WSKWebUploader, add `Sources/WebServerKitDAV` or `Sources/WebServerKitUploader` as well. Finally, link `libz` (via Target > Build Phases > Link Binary With Libraries), plus `libxml2` if you use WSKWebDAVServer.
 
 Help & Support
 ==============
 
-For help with using WSKWebServer, it's best to ask your question on Stack Overflow with the [`gcdwebserver`](http://stackoverflow.com/questions/tagged/gcdwebserver) tag. For bug reports and enhancement requests you can use [issues](https://github.com/swisspol/GCDWebServer/issues) in this project.
+For bug reports and enhancement requests, please use [issues](https://github.com/TimOliver/WebServerKit/issues) in this project.
 
 Be sure to read this entire README first though!
 
 Hello World
 ===========
 
-These code snippets show how to implement a custom HTTP server that runs on port 8080 and returns a "Hello World" HTML page to any request. Since WSKWebServer uses GCD blocks to handle requests, no subclassing or delegates are needed, which results in very clean code.
+These code snippets show how to implement a custom HTTP server that runs on port 8080 and returns a "Hello World" HTML page to any request. Since WebServerKit uses GCD blocks to handle requests, no subclassing or delegates are needed, which results in very clean code.
 
-**IMPORTANT:** If not using CocoaPods, be sure to add the `libz` shared system library to the Xcode target for your app.
+**IMPORTANT:** If you added the sources to your project manually, be sure to link the `libz` shared system library to your app's target. Swift Package Manager and Carthage handle this for you.
 
 **macOS version (command line tool):**
 ```objectivec
@@ -162,7 +163,7 @@ int main(int argc, const char* argv[]) {
 ***webServer.swift***
 ```swift
 import Foundation
-import WSKWebServer
+import WebServerKit
 
 func initWebServer() {
 
@@ -181,8 +182,8 @@ func initWebServer() {
 
 ***WebServer-Bridging-Header.h***
 ```objectivec
-#import <WSKWebServer/WSKWebServer.h>
-#import <WSKWebServer/WSKDataResponse.h>
+#import <WebServerKit/WSKWebServer.h>
+#import <WebServerKit/WSKDataResponse.h>
 ```
 
 Web Based Uploads in iOS Apps
@@ -260,7 +261,7 @@ Simply instantiate and run a ```WSKWebDAVServer``` instance then connect to ```h
 Serving a Static Website
 ========================
 
-WSKWebServer includes a built-in handler that can recursively serve a directory and set [Cache-Control](http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.9). Its URL prefix matches case-insensitively. Filenames follow the filesystem's case rules. Directory requests without a trailing slash receive a 307 redirect that preserves the query so relative links resolve in the right folder.
+WebServerKit includes a built-in handler that can recursively serve a directory and set [Cache-Control](http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.9). Its URL prefix matches case-insensitively. Filenames follow the filesystem's case rules. Directory requests without a trailing slash receive a 307 redirect that preserves the query so relative links resolve in the right folder.
 
 **macOS version (command line tool):**
 ```objectivec
@@ -279,7 +280,7 @@ int main(int argc, const char* argv[]) {
 ```
 
 LAN Sharing and Long-Lived File Serving
-======================================
+=======================================
 
 WebServerKit is intended for trusted local networks. For short sharing sessions, start and stop the uploader and WebDAV server together, and handle startup errors from either server. Their ports and lifetimes are independent. Test background transitions and local-network permissions on a real iOS device; simulator results do not cover those conditions.
 
@@ -317,7 +318,7 @@ Run `./Run-Tests.sh` for the validation gate, including a short concurrent-trans
 
 The [native iPhone smoke test](Scripts/DeviceSmoke/README.md) installs a separate synthetic-data host to check concurrent HTTP/WebDAV transfers, cancellation cleanup, advertised hostname access, and background/resume on a physical device over Wi-Fi.
 
-Using WSKWebServer
+Using WebServerKit
 ==================
 
 You start by creating an instance of the ```WSKWebServer``` class. Note that you can have multiple web servers running in the same app as long as they listen on different ports.
@@ -326,30 +327,30 @@ Then you add one or more "handlers" to the server: each handler gets a chance to
 
 Finally you start the server on a given port.
 
-Understanding WSKWebServer's Architecture
+Understanding WebServerKit's Architecture
 =========================================
 
-WSKWebServer's architecture consists of only 4 core classes:
-* [WSKWebServer](WSKWebServer/Core/WSKWebServer.h) manages the socket that listens for new HTTP connections and the list of handlers used by the server.
-* [WSKConnection](WSKWebServer/Core/WSKConnection.h) is instantiated by ```WSKWebServer``` to handle each new HTTP connection. Each instance stays alive until the connection is closed. You cannot use this class directly, but it is exposed so you can subclass it to override some hooks.
-* [WSKRequest](WSKWebServer/Core/WSKRequest.h) is created by the ```WSKConnection``` instance after HTTP headers have been received. It wraps the request and handles the HTTP body if any. WSKWebServer comes with [several subclasses](WSKWebServer/Requests) of ```WSKRequest``` to handle common cases like storing the body in memory or stream it to a file on disk.
-* [WSKResponse](WSKWebServer/Core/WSKResponse.h) is created by the request handler and wraps the response HTTP headers and optional body. WSKWebServer comes with [several subclasses](WSKWebServer/Responses) of ```WSKResponse``` to handle common cases like HTML text in memory or streaming a file from disk.
+WebServerKit's architecture consists of only 4 core classes:
+* [WSKWebServer](Sources/WebServerKit/Core/WSKWebServer.h) manages the socket that listens for new HTTP connections and the list of handlers used by the server.
+* [WSKConnection](Sources/WebServerKit/Core/WSKConnection.h) is instantiated by ```WSKWebServer``` to handle each new HTTP connection. Each instance stays alive until the connection is closed. You cannot use this class directly, but it is exposed so you can subclass it to override some hooks.
+* [WSKRequest](Sources/WebServerKit/Core/WSKRequest.h) is created by the ```WSKConnection``` instance after HTTP headers have been received. It wraps the request and handles the HTTP body if any. WebServerKit comes with [several subclasses](Sources/WebServerKit/Requests) of ```WSKRequest``` to handle common cases like storing the body in memory or stream it to a file on disk.
+* [WSKResponse](Sources/WebServerKit/Core/WSKResponse.h) is created by the request handler and wraps the response HTTP headers and optional body. WebServerKit comes with [several subclasses](Sources/WebServerKit/Responses) of ```WSKResponse``` to handle common cases like HTML text in memory or streaming a file from disk.
 
 Implementing Handlers
 =====================
 
-WSKWebServer relies on "handlers" to process incoming web requests and generating responses. Handlers are implemented with GCD blocks which makes it very easy to provide your own. However, they are executed on arbitrary threads within GCD so __special attention must be paid to thread-safety and re-entrancy__.
+WebServerKit relies on "handlers" to process incoming web requests and generating responses. Handlers are implemented with GCD blocks which makes it very easy to provide your own. However, they are executed on arbitrary threads within GCD so __special attention must be paid to thread-safety and re-entrancy__.
 
 Handlers require 2 GCD blocks:
 * The ```WSKMatchBlock``` is called on every handler added to the ```WSKWebServer``` instance whenever a web request has started (i.e. HTTP headers have been received). It is passed the basic info for the web request (HTTP method, URL, headers...) and must decide if it wants to handle it or not. If yes, it must return a new ```WSKRequest``` instance (see above) created with this info. Otherwise, it simply returns nil.
-* The ```WSKProcessBlock``` or ```WSKAsyncProcessBlock``` is called after the web request has been fully received and is passed the ```WSKRequest``` instance created at the previous step. It must return synchronously (if using ```WSKProcessBlock```) or asynchronously (if using ```WSKAsyncProcessBlock```) a ```WSKResponse``` instance (see above) or nil on error, which will result in a 500 HTTP status code returned to the client. It's however recommended to return an instance of [WSKErrorResponse](WSKWebServer/Responses/WSKErrorResponse.h) on error so more useful information can be returned to the client.
+* The ```WSKProcessBlock``` or ```WSKAsyncProcessBlock``` is called after the web request has been fully received and is passed the ```WSKRequest``` instance created at the previous step. It must return synchronously (if using ```WSKProcessBlock```) or asynchronously (if using ```WSKAsyncProcessBlock```) a ```WSKResponse``` instance (see above) or nil on error, which will result in a 500 HTTP status code returned to the client. It's however recommended to return an instance of [WSKErrorResponse](Sources/WebServerKit/Responses/WSKErrorResponse.h) on error so more useful information can be returned to the client.
 
 Note that most methods on ```WSKWebServer``` to add handlers only require the ```WSKProcessBlock``` or ```WSKAsyncProcessBlock``` as they already provide a built-in ```WSKMatchBlock``` e.g. to match a URL path with a Regex.
 
 Asynchronous HTTP Responses
 ===========================
 
-New in WSKWebServer 3.0 is the ability to process HTTP requests asynchronously i.e. add handlers to the server which generate their ```WSKResponse``` asynchronously. This is achieved by adding handlers that use a ```WSKAsyncProcessBlock``` instead of a ```WSKProcessBlock```. Here's an example:
+WebServerKit can process HTTP requests asynchronously, i.e. you can add handlers to the server which generate their ```WSKResponse``` asynchronously. This is achieved by adding handlers that use a ```WSKAsyncProcessBlock``` instead of a ```WSKProcessBlock```. Here's an example:
 
 **(Synchronous version)** The handler blocks while generating the HTTP response:
 ```objectivec
@@ -363,7 +364,7 @@ New in WSKWebServer 3.0 is the ability to process HTTP requests asynchronously i
 }];
 ```
 
-**(Asynchronous version)** The handler returns immediately and calls back WSKWebServer later with the generated HTTP response:
+**(Asynchronous version)** The handler returns immediately and calls back WebServerKit later with the generated HTTP response:
 ```objectivec
 [webServer addDefaultHandlerForMethod:@"GET"
                          requestClass:[WSKRequest class]
@@ -406,30 +407,30 @@ New in WSKWebServer 3.0 is the ability to process HTTP requests asynchronously i
 
 *Note that you can even combine both the asynchronous and advanced asynchronous versions to return asynchronously an asynchronous HTTP response!*
 
-WSKWebServer & Background Mode for iOS Apps
+WebServerKit & Background Mode for iOS Apps
 ===========================================
 
 When doing networking operations in iOS apps, you must handle carefully [what happens when iOS puts the app in the background](https://developer.apple.com/library/ios/technotes/tn2277/_index.html). Typically you must stop any network servers while the app is in the background and restart them when the app comes back to the foreground. This can become quite complex considering servers might have ongoing connections when they need to be stopped.
 
-WSKWebServer handles these transitions automatically:
+WebServerKit handles these transitions automatically:
 
 - When the app enters the background with active connections, the server requests a background task to give transfers time to finish. It does not acquire that task merely because a foreground connection opens.
 - The system controls the available background time. New requests do not grant indefinite runtime; apps must handle expiration and interrupted transfers.
 - With the default `WSKOption_AutomaticallySuspendInBackground: @YES`, the server stops listening when it becomes idle in the background, or immediately if it was already idle. It resumes when the app returns to the foreground.
 - Setting that option to `@NO` disables the library's automatic suspension; it does not prevent the operating system from suspending the app. Keep the default on tvOS.
 
-HTTP connections are often initiated in batches (or bursts), for instance when loading a web page with multiple resources. This makes it difficult to accurately detect when the *very last* HTTP connection has been closed: it's possible 2 consecutive HTTP connections part of the same batch would be separated by a small delay instead of overlapping. It would be bad for the client if WSKWebServer suspended itself right in between. The ```WSKOption_ConnectedStateCoalescingInterval``` option solves this problem elegantly by forcing WSKWebServer to wait some extra delay before performing any action after the last HTTP connection has been closed, just in case a new HTTP connection is initiated within this delay.
+HTTP connections are often initiated in batches (or bursts), for instance when loading a web page with multiple resources. This makes it difficult to accurately detect when the *very last* HTTP connection has been closed: it's possible 2 consecutive HTTP connections part of the same batch would be separated by a small delay instead of overlapping. It would be bad for the client if WebServerKit suspended itself right in between. The ```WSKOption_ConnectedStateCoalescingInterval``` option solves this problem elegantly by forcing WebServerKit to wait some extra delay before performing any action after the last HTTP connection has been closed, just in case a new HTTP connection is initiated within this delay.
 
-Logging in WSKWebServer
+Logging in WebServerKit
 =======================
 
-Both for debugging and informational purpose, WSKWebServer logs messages extensively whenever something happens. Furthermore, when building WSKWebServer in "Debug" mode versus "Release" mode, it logs even more information but also performs a number of internal consistency checks. To enable this behavior, define the preprocessor constant ```DEBUG=1``` when compiling WSKWebServer. In Xcode target settings, this can be done by adding ```DEBUG=1``` to the build setting ```GCC_PREPROCESSOR_DEFINITIONS``` when building in "Debug" configuration. Finally, you can also control the logging verbosity at run time by calling ```+[WSKWebServer setLogLevel:]```.
+Both for debugging and informational purpose, WebServerKit logs messages extensively whenever something happens. Furthermore, when building WebServerKit in "Debug" mode versus "Release" mode, it logs even more information but also performs a number of internal consistency checks. To enable this behavior, define the preprocessor constant ```DEBUG=1``` when compiling WebServerKit. In Xcode target settings, this can be done by adding ```DEBUG=1``` to the build setting ```GCC_PREPROCESSOR_DEFINITIONS``` when building in "Debug" configuration. Finally, you can also control the logging verbosity at run time by calling ```+[WSKWebServer setLogLevel:]```.
 
-By default, all messages logged by WSKWebServer are sent to its built-in logging facility, which simply outputs to ```stderr``` (assuming a terminal type device is connected). In order to better integrate with the rest of your app or because of the amount of information logged, you might want to use another logging facility.
+By default, all messages logged by WebServerKit are sent to its built-in logging facility, which simply outputs to ```stderr``` (assuming a terminal type device is connected). In order to better integrate with the rest of your app or because of the amount of information logged, you might want to use another logging facility.
 
-WSKWebServer has automatic support for [XLFacility](https://github.com/swisspol/XLFacility) (by the same author as WSKWebServer and also open-source): if it is in the same Xcode project, WSKWebServer should use it automatically instead of the built-in logging facility (see [WSKPrivate.h](WSKWebServer/Core/WSKPrivate.h) for the implementation details).
+WebServerKit has automatic support for [XLFacility](https://github.com/swisspol/XLFacility) (by the author of GCDWebServer and also open-source): if it is in the same Xcode project, WebServerKit should use it automatically instead of the built-in logging facility (see [WSKPrivate.h](Sources/WebServerKit/Internal/WSKPrivate.h) for the implementation details).
 
-It's also possible to use a custom logging facility - see [WSKWebServer.h](WSKWebServer/Core/WSKWebServer.h) for more information.
+It's also possible to use a custom logging facility - see [WSKWebServer.h](Sources/WebServerKit/Core/WSKWebServer.h) for more information.
 
 Advanced Example 1: Implementing HTTP Redirects
 ===============================================
@@ -453,7 +454,7 @@ Advanced Example 2: Implementing Forms
 
 To implement an HTTP form, you need a pair of handlers:
 * The GET handler does not expect any body in the HTTP request and therefore uses the ```WSKRequest``` class. The handler generates a response containing a simple HTML form.
-* The POST handler expects the form values to be in the body of the HTTP request and percent-encoded. Fortunately, WSKWebServer provides the request class ```WSKURLEncodedFormRequest``` which can automatically parse such bodies. The handler simply echoes back the value from the user submitted form.
+* The POST handler expects the form values to be in the body of the HTTP request and percent-encoded. Fortunately, WebServerKit provides the request class ```WSKURLEncodedFormRequest``` which can automatically parse such bodies. The handler simply echoes back the value from the user submitted form.
 
 ```objectivec
 [webServer addHandlerForMethod:@"GET"
@@ -488,7 +489,7 @@ To implement an HTTP form, you need a pair of handlers:
 Advanced Example 3: Serving a Dynamic Website
 =============================================
 
-WSKWebServer provides an extension to the ```WSKDataResponse``` class that can return HTML content generated from a template and a set of variables (using the format ```%variable%```). It is a very basic template system and is really intended as a starting point to building more advanced template systems by subclassing ```WSKResponse```.
+WebServerKit provides an extension to the ```WSKDataResponse``` class that can return HTML content generated from a template and a set of variables (using the format ```%variable%```). It is a very basic template system and is really intended as a starting point to building more advanced template systems by subclassing ```WSKResponse```.
 
 Assuming you have a website directory in your app containing HTML template files along with the corresponding CSS, scripts and images, it's pretty easy to turn it into a dynamic website:
 
@@ -527,6 +528,6 @@ NSString* websitePath = [[NSBundle mainBundle] pathForResource:@"Website" ofType
 Final Example: File Downloads and Uploads From iOS App
 ======================================================
 
-WSKWebServer was originally written for the [ComicFlow](http://itunes.apple.com/us/app/comicflow/id409290355?mt=8) comic reader app for iPad. It allow users to connect to their iPad with their web browser over WiFi and then upload, download and organize comic files inside the app.
+GCDWebServer was originally written for the ComicFlow comic reader app for iPad. It allow users to connect to their iPad with their web browser over WiFi and then upload, download and organize comic files inside the app.
 
-ComicFlow is [entirely open-source](https://github.com/swisspol/ComicFlow) and you can see how it uses WSKWebServer in the [WebServer.h](https://github.com/swisspol/ComicFlow/blob/master/Classes/WebServer.h) and [WebServer.m](https://github.com/swisspol/ComicFlow/blob/master/Classes/WebServer.m) files.
+ComicFlow is [entirely open-source](https://github.com/swisspol/ComicFlow) and you can see how it uses GCDWebServer in the [WebServer.h](https://github.com/swisspol/ComicFlow/blob/master/Classes/WebServer.h) and [WebServer.m](https://github.com/swisspol/ComicFlow/blob/master/Classes/WebServer.m) files.
