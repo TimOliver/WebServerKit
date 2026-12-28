@@ -74,9 +74,30 @@
   height: 20px;
 }
 
-#move-input {
+#move-input, #delete-input {
   width: 80%;
   height: 20px;
+}
+
+#delete-modal .modal-title, #delete-modal .alert {
+  overflow-wrap: anywhere;
+}
+
+#delete-warning {
+  margin-bottom: 0px;
+}
+
+#delete-form {
+  margin-top: 20px;
+}
+
+#delete-form label {
+  font-weight: normal;
+  margin-bottom: 0px;
+}
+
+#delete-input {
+  font-size: 16px;  /* Safari on iPhone zooms into anything smaller, hiding the name being entered */
 }
 
 /* Bootstrap overrides */

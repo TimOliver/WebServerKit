@@ -389,7 +389,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
                                                     @"footer": footer ? footer : @""
                                                 }];
 
-            // The UI's one-click delete and move buttons are worth clickjacking —
+            // The UI's delete and move buttons are worth clickjacking —
             // and the "#/path" fragment even lets an attacker aim the framed page
             // at a chosen folder — so refuse to be framed at all. Only
             // "frame-ancestors" is set: a full CSP would have to allow
@@ -1235,7 +1235,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
 }
 
 // Types a browser renders but cannot execute. Serving a shared file INLINE puts it in this
-// server's own origin, and this interface's one-click buttons delete and move files — so an
+// server's own origin, and this interface can delete and move files — so an
 // uploaded ".html" served inline is stored XSS against the share. /download forces "attachment"
 // for exactly that reason, which is also why it cannot simply be relaxed: <img src="/download?…">
 // gets a save dialog instead of a picture.

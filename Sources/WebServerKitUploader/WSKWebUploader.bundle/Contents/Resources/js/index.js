@@ -85,6 +85,50 @@ function _canWrite(directory) {
   return false;
 }
 
+// The item named in the delete prompt, or null when there is nothing to confirm. Captured when the
+// prompt opens, because the listing can refresh behind it and put another row under the pointer.
+var _itemToDelete = null;
+
+// Compare names the way people type them. A device may store accents decomposed, the page shows a run
+// of spaces as one, and some keyboards insert curly quotes.
+function _comparableName(name) {
+  name = String(name);
+  if (name.normalize) name = name.normalize('NFKC');
+  return name.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+// Deleting a folder takes everything inside it, so its name must be entered as well.
+function _deleteIsConfirmed() {
+  var item = _itemToDelete;
+  if (!item || !item.ready) return false;
+  var entered = _comparableName($('#delete-input').val());
+  return !item.isFolder || (entered !== '' && entered === _comparableName(item.name));
+}
+
+function _updateDeleteButton() {
+  $('#delete-confirm').prop('disabled', !_deleteIsConfirmed());
+}
+
+function _askToDelete(item) {
+  _itemToDelete = item;
+  $('#delete-name').text(item.name);
+  $('#delete-device').text(_device);
+  $('#delete-contents').text(item.isFolder ? 'the folder and everything inside it' : 'the file');
+  $('#delete-confirm').text(item.isFolder ? 'Delete Folder' : 'Delete File');
+  $('#delete-form').toggle(item.isFolder);
+  $('#delete-input').val('');
+  _updateDeleteButton();
+  $('#delete-modal').modal('show');
+  if (!item.isFolder) return;
+
+  // Only a detail, so the prompt neither waits for it nor reports a failure.
+  $.getJSON('list', {path: item.path}).done(function(contents) {
+    if (item !== _itemToDelete || !contents.length) return;
+    $('#delete-contents').append(document.createTextNode(' (' + contents.length + (contents.length === 1 ? ' item)' : ' items)')));
+  });
+}
+
 function _updateControls() {
   $('#upload-file, #fileupload, #create-folder, .button-move, .button-delete').prop('disabled', !_destinationReady());
 }
@@ -238,16 +282,12 @@ function _reload(path, background) {
     });
     
     $(".button-delete").click(function(event) {
-      var path = $(this).parent().parent().data("path");
-      $.ajax({
-        url: 'delete',
-        type: 'POST',
-        data: {path: path},
-        dataType: 'json'
-      }).fail(function(jqXHR, textStatus, errorThrown) {
-        _showError("Failed deleting \"" + path + "\"", textStatus, errorThrown);
-      }).always(function() {
-        _reload(_requestedPath);
+      var row = $(this).parent().parent();
+      _askToDelete({
+        name: row.data("name"),
+        path: row.data("path"),
+        isFolder: row.data("size") == null,
+        directory: _path
       });
     });
     
@@ -445,6 +485,45 @@ $(document).ready(function() {
         _reload(_requestedPath);
       });
     }
+  });
+  
+  $("#delete-modal").on("shown.bs.modal", function(event) {
+    var item = _itemToDelete;
+    if (!item) return;  // Dismissed while it was still opening.
+    $(item.isFolder ? "#delete-input" : "#delete-cancel").focus();
+    // The prompt can open with this button right over the one that was clicked, so give a
+    // double-click time to finish before enabling it.
+    setTimeout(function() {
+      item.ready = true;
+      _updateDeleteButton();
+    }, 500);
+  }).on("hide.bs.modal", function(event) {
+    _itemToDelete = null;
+    _updateDeleteButton();
+  });
+  
+  $("#delete-input").on("input", _updateDeleteButton).keypress(function(event) {
+    if (event.keyCode == ENTER_KEYCODE) {
+      $("#delete-confirm").click();
+    }
+  });
+  
+  $("#delete-confirm").click(function(event) {
+    // jQuery runs this even while the button is disabled, so never rely on that alone.
+    if (!_deleteIsConfirmed()) return;
+    var item = _itemToDelete;
+    $("#delete-modal").modal("hide");
+    if (!_canWrite(item.directory)) return;
+    $.ajax({
+      url: 'delete',
+      type: 'POST',
+      data: {path: item.path},
+      dataType: 'json'
+    }).fail(function(jqXHR, textStatus, errorThrown) {
+      _showError("Failed deleting \"" + item.path + "\"", textStatus, errorThrown);
+    }).always(function() {
+      _reload(_requestedPath);
+    });
   });
   
   $("#reload").click(function(event) {

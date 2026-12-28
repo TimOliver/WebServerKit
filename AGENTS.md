@@ -280,8 +280,8 @@ xcodebuild -project WebServerKit.xcodeproj -scheme "WebServerKit (tvOS)" -config
 ### File serving and connection reuse
 
 - EVERY file-vending surface honours `Range`/`If-Range`, including uploader `/download`.
-- `/download` is always an attachment (stored-XSS defence — the uploader's one-click buttons
-  run in the server's origin); `/preview` serves an inert-media ALLOW-list inline with
+- `/download` is always an attachment (stored-XSS defence — the uploader's delete and move
+  buttons run in the server's origin); `/preview` serves an inert-media ALLOW-list inline with
   `nosniff` + subresource-denying CSP — SVG and PDF excluded deliberately (both carry
   script; that exclusion is why it's an allow-list, not "anything image/*"). Both share one
   resolution walk.

@@ -2125,8 +2125,8 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     [fm removeItemAtPath:dir error:NULL];
 }
 
-// Rendering a shared file INLINE puts it in the server's own origin, and this UI's one-click
-// buttons delete and move files — so an uploaded .html or .svg served inline is stored XSS against
+// Rendering a shared file INLINE puts it in the server's own origin, and this UI can
+// delete and move files — so an uploaded .html or .svg served inline is stored XSS against
 // the share itself. That is the whole reason /download forces "attachment", and it is also why a
 // media-rich UI cannot simply drop the flag: <img src="/download?..."> triggers a save dialog
 // rather than rendering.
@@ -2277,7 +2277,7 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
 // The uploader's bundle contains index.html, and the base-path handler serves that bundle at
 // "/", so "/index.html" returned the raw template — the same UI, with none of the framing
 // headers the "/" handler sets. Framing that path instead of "/" therefore defeated the
-// clickjacking defence outright, on a UI whose one-click buttons delete and move files.
+// clickjacking defence outright, on a UI whose buttons delete and move files.
 - (void)testUploaderTemplatePathCannotBypassFramingHeaders {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = MakeTempDirectory();
