@@ -124,6 +124,8 @@ function _askToDelete(item) {
 
   // Only a detail, so the prompt neither waits for it nor reports a failure.
   $.getJSON('list', {path: item.path}).done(function(contents) {
+    // Sent back with the deletion, so that nothing which arrives while the prompt is open goes too.
+    item.contents = JSON.stringify(contents.map(function(entry) { return entry.name + '/' + (entry.size == null ? '' : entry.size); }));
     if (item !== _itemToDelete || !contents.length) return;
     $('#delete-contents').append(document.createTextNode(' (' + contents.length + (contents.length === 1 ? ' item)' : ' items)')));
   });
@@ -286,6 +288,7 @@ function _reload(path, background) {
       _askToDelete({
         name: row.data("name"),
         path: row.data("path"),
+        size: row.data("size"),
         isFolder: row.data("size") == null,
         directory: _path
       });
@@ -518,7 +521,7 @@ $(document).ready(function() {
       url: 'delete',
       type: 'POST',
       // Only sent from here, so a server can refuse older pages, which never asked.
-      data: {path: item.path, confirmed: 1},
+      data: {path: item.path, confirmed: 1, size: item.size, contents: item.contents},
       dataType: 'json'
     }).fail(function(jqXHR, textStatus, errorThrown) {
       _showError("Failed deleting \"" + item.path + "\"", textStatus, errorThrown);

@@ -1910,6 +1910,58 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     return [WSKDataResponse responseWithJSONObject:@{}];
 }
 
+// The page sends back what its prompt was about: a file's size, or the name and size of everything
+// directly in a folder. A prompt can stay open for as long as anybody likes, and whatever has arrived
+// or taken the item's name in the meantime was never part of the question. Call this with
+// _fileOperationLock held.
+- (BOOL)_itemAtPath:(NSString *)path isDirectory:(BOOL)isDirectory matchesPrompt:(NSDictionary<NSString *, NSString *> *)arguments {
+    NSFileManager *const manager = [NSFileManager defaultManager];
+    NSDictionary *const attributes = [manager attributesOfItemAtPath:path error:NULL];
+
+    if ([attributes.fileType isEqualToString:NSFileTypeSymbolicLink]) {
+        return YES;  // Only the link goes. The page lists it with the size or contents of what it points to.
+    }
+
+    NSString *const seen = arguments[isDirectory ? @"contents" : @"size"];
+
+    if (!seen.length) {
+        // Nothing to compare with, unless it was a file and is now a folder, or the other way around.
+        return !arguments[isDirectory ? @"size" : @"contents"].length;
+    }
+
+    if (!isDirectory) {
+        return [seen isEqualToString:[NSString stringWithFormat:@"%llu", attributes.fileSize]];
+    }
+
+    // Nil if the form's charset allows text that UTF-8 can't hold. +JSONObjectWithData: raises for that.
+    NSData *const data = [seen dataUsingEncoding:NSUTF8StringEncoding];
+    NSObject *const entries = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    NSArray<NSString *> *const names = [manager contentsOfDirectoryAtPath:path error:NULL];
+
+    if (!names || ![entries isKindOfClass:[NSArray class]]) {
+        return NO;  // Can't tell, so don't delete.
+    }
+
+    NSSet *const expected = [NSSet setWithArray:(NSArray *)entries];
+
+    for (NSString *const name in names) {
+        // Not everything in a folder is listed, so only what would have been can be new.
+        NSString *resolvedName = nil;
+        NSString *resolvedPath = nil;
+        BOOL const isHidden = !_allowHiddenItems && WSKNameIsHidden(name);
+        NSString *const type = isHidden ? nil : WSKServableFileTypeAtPath([path stringByAppendingPathComponent:name], _uploadDirectory, _allowHiddenItems, &resolvedName, &resolvedPath);
+        BOOL const isFile = [type isEqualToString:NSFileTypeRegular];
+        id const size = isFile ? [manager attributesOfItemAtPath:resolvedPath error:NULL][NSFileSize] : @"";
+        BOOL const isListed = type && (!isFile || [self _checkFileExtensionForName:name resolvedName:resolvedName]);
+
+        if (isListed && ![expected containsObject:[NSString stringWithFormat:@"%@/%@", name, size]]) {
+            return NO;
+        }
+    }
+
+    return YES;
+}
+
 - (WSKResponse *)deleteItem:(WSKURLEncodedFormRequest *)request {
     WSKResponse *const crossOrigin = [self _rejectIfCrossOrigin:request];
     if (crossOrigin) {
@@ -2000,6 +2052,12 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
 
         if (unremovable) {
             return [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Forbidden message:@"Deleting \"%@\" is not allowed: \"%@\" cannot be removed", relativePath, unremovable];
+        }
+
+        if (![self _itemAtPath:absolutePath isDirectory:isDirectory matchesPrompt:request.arguments]) {
+            WSKResponse *const refusal = [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Conflict message:@"\"%@\" changed after its deletion was confirmed.", relativePath];
+            refusal.reasonPhrase = @"This has changed. Check it, then try again";
+            return refusal;
         }
 
         if (![self shouldDeleteItemAtPath:absolutePath]) {

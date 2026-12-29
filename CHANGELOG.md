@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 - For up to an hour after an update from a version older than 4.0, browsers could run the old script in the new page. It deleted items without asking, and left Upload Files and Create Folder greyed out.
+- Confirming a deletion in the uploader could also delete files that arrived while the prompt was open, or a different file that had taken the item's name. It's now refused if the file, or anything directly inside the folder, has changed.
 
 ## 4.0.1 - 2026-12-28
 

@@ -2393,6 +2393,160 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     [fm removeItemAtPath:dir error:NULL];
 }
 
+// The prompt can stay open for minutes, and other browsers and the app itself carry on meanwhile.
+// Whatever has arrived since, or has taken the item's name, was never part of the question.
+- (void)testDeletionsOnlyCoverWhatThePromptShowed {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = MakeTempDirectory();
+    NSString *folder = [dir stringByAppendingPathComponent:@"Batman"];
+    NSString *first = [folder stringByAppendingPathComponent:@"Issue 1.cbz"];
+    NSString *second = [folder stringByAppendingPathComponent:@"Issue 2.cbz"];
+    XCTAssertTrue([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([UTF8Data(@"comic") writeToFile:first atomically:YES]);
+    // Never listed, so its arrival isn't news.
+    XCTAssertTrue([UTF8Data(@"app") writeToFile:[folder stringByAppendingPathComponent:@".hidden"] atomically:YES]);
+
+    WSKWebUploader *server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *host = [NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port];
+
+    NSString * (^post)(NSString *) = ^(NSString *body) {
+        return SendRawRequest(server.port, [NSString stringWithFormat:@"POST /delete HTTP/1.1\r\nHost: %@\r\nOrigin: http://%@\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %lu\r\n\r\n%@", host, host, (unsigned long)body.length, body]);
+    };
+    NSString *seen = @"path=%2FBatman%2F&contents=%5B%22Issue+1.cbz%2F5%22%5D";  // ["Issue 1.cbz/5"]
+
+    // Another comic arrives in the folder.
+    XCTAssertTrue([UTF8Data(@"another") writeToFile:second atomically:YES]);
+    NSString *reply = post(seen);
+    XCTAssertTrue([reply hasPrefix:@"HTTP/1.1 409 This has changed"], @"%@", reply);
+    XCTAssertTrue([fm fileExistsAtPath:first] && [fm fileExistsAtPath:second]);
+
+    // Another comic takes the name of one that was there.
+    XCTAssertTrue([fm removeItemAtPath:second error:NULL]);
+    XCTAssertTrue([UTF8Data(@"another") writeToFile:first atomically:YES]);
+    XCTAssertTrue(ReplyHasStatus(post(seen), 409));
+    XCTAssertTrue(ReplyHasStatus(post(@"path=%2FBatman%2FIssue+1.cbz&size=5"), 409));
+    XCTAssertTrue([fm fileExistsAtPath:first]);
+
+    // Just what the prompt was about, even if some of it has gone since.
+    XCTAssertTrue(ReplyHasStatus(post(@"path=%2FBatman%2FIssue+1.cbz&size=7"), 200));
+    XCTAssertFalse([fm fileExistsAtPath:first]);
+    XCTAssertTrue(ReplyHasStatus(post(seen), 200));
+    XCTAssertFalse([fm fileExistsAtPath:folder]);
+
+    // The page has to spell it the way that the server does, or no folder could be deleted.
+    NSString *script = SendRawRequest(server.port, [NSString stringWithFormat:@"GET /js/index.js HTTP/1.1\r\nHost: %@\r\n\r\n", host]);
+    XCTAssertTrue([script containsString:@"entry.name + '/' + (entry.size == null ? '' : entry.size)"]);
+    XCTAssertTrue([script containsString:@"size: item.size, contents: item.contents"]);
+
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
+// Only the link itself goes. The page lists it with the size or the contents of what it points to.
+- (void)testDeletingALinkIsNotComparedWithWhatItPointsTo {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = MakeTempDirectory();
+    NSString *folder = [dir stringByAppendingPathComponent:@"Batman"];
+    NSString *comic = [folder stringByAppendingPathComponent:@"Issue 1.cbz"];
+    NSString *folderLink = [dir stringByAppendingPathComponent:@"Latest"];
+    NSString *comicLink = [dir stringByAppendingPathComponent:@"Latest.cbz"];
+    XCTAssertTrue([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([UTF8Data(@"comic") writeToFile:comic atomically:YES]);
+    XCTAssertTrue([fm createSymbolicLinkAtPath:folderLink withDestinationPath:folder error:NULL]);
+    XCTAssertTrue([fm createSymbolicLinkAtPath:comicLink withDestinationPath:comic error:NULL]);
+
+    WSKWebUploader *server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *host = [NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port];
+
+    NSString * (^post)(NSString *) = ^(NSString *body) {
+        return SendRawRequest(server.port, [NSString stringWithFormat:@"POST /delete HTTP/1.1\r\nHost: %@\r\nOrigin: http://%@\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %lu\r\n\r\n%@", host, host, (unsigned long)body.length, body]);
+    };
+    XCTAssertTrue(ReplyHasStatus(post(@"path=%2FLatest.cbz&size=5"), 200));
+    XCTAssertTrue(ReplyHasStatus(post(@"path=%2FLatest%2F&contents=%5B%22Issue+1.cbz%2F5%22%5D"), 200));
+    XCTAssertNil([fm attributesOfItemAtPath:comicLink error:NULL]);
+    XCTAssertNil([fm attributesOfItemAtPath:folderLink error:NULL]);
+    XCTAssertTrue([fm fileExistsAtPath:comic]);
+
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
+// Nothing in the server catches exceptions, so a request that raised one would take the whole app down.
+// An empty folder and an empty file are what nonsense could be mistaken for.
+- (void)testDeletionsRefuseContentsThatMakeNoSense {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = MakeTempDirectory();
+    NSString *folder = [dir stringByAppendingPathComponent:@"Batman"];
+    NSString *file = [dir stringByAppendingPathComponent:@"Issue 1.cbz"];
+    XCTAssertTrue([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([[NSData data] writeToFile:file atomically:YES]);
+
+    WSKWebUploader *server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *host = [NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port];
+
+    NSString * (^post)(NSString *, NSString *) = ^(NSString *parameters, NSString *body) {
+        return SendRawRequest(server.port, [NSString stringWithFormat:@"POST /delete HTTP/1.1\r\nHost: %@\r\nOrigin: http://%@\r\nContent-Type: application/x-www-form-urlencoded%@\r\nContent-Length: %lu\r\n\r\n%@", host, host, parameters, (unsigned long)body.length, body]);
+    };
+
+    // path=/Batman&contents=["\uD800"]. Half a surrogate pair fits in UTF-16, but not in the UTF-8 that JSON is read from.
+    NSString *half = @"p%00a%00t%00h%00=%2F%00B%00a%00t%00m%00a%00n%00&c%00o%00n%00t%00e%00n%00t%00s%00=%5B%00%22%00%00%D8%22%00%5D%00";
+    NSString *reply = post(@"; charset=utf-16le", half);
+    XCTAssertTrue(ReplyHasStatus(reply, 409), @"%@", reply);
+
+    for (NSString *body in @[@"path=%2FBatman%2F&contents=nonsense", @"path=%2FBatman%2F&contents=%7B%7D", @"path=%2FIssue+1.cbz&size=nonsense", @"path=%2FIssue+1.cbz&size=0x5"]) {
+        XCTAssertTrue(ReplyHasStatus(post(@"", body), 409), @"%@", body);
+    }
+    XCTAssertTrue([fm fileExistsAtPath:folder] && [fm fileExistsAtPath:file]);
+
+    // What the page sends for them.
+    XCTAssertTrue(ReplyHasStatus(post(@"", @"path=%2FBatman%2F&contents=%5B%5D"), 200));
+    XCTAssertTrue(ReplyHasStatus(post(@"", @"path=%2FIssue+1.cbz&size=0"), 200));
+    XCTAssertFalse([fm fileExistsAtPath:folder] || [fm fileExistsAtPath:file]);
+
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
+// An app can leave files out of the listing by their type, or put the hidden ones in.
+- (void)testDeletionsAreComparedWithWhatIsListed {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = MakeTempDirectory();
+    NSString *folder = [dir stringByAppendingPathComponent:@"Photos"];
+    NSString *notes = [dir stringByAppendingPathComponent:@"notes.txt"];
+    XCTAssertTrue([UTF8Data(@"notes") writeToFile:notes atomically:YES]);
+    NSString *seen = @"path=%2FPhotos%2F&contents=%5B%22one.jpg%2F5%22%5D";  // ["one.jpg/5"]
+
+    for (NSString *other in @[@"notes", @".new.jpg"]) {
+        BOOL isLink = [other isEqualToString:@"notes"];
+        XCTAssertTrue([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL]);
+        XCTAssertTrue([UTF8Data(@"photo") writeToFile:[folder stringByAppendingPathComponent:@"one.jpg"] atomically:YES]);
+        NSString *path = [folder stringByAppendingPathComponent:other];
+        XCTAssertTrue(isLink ? [fm createSymbolicLinkAtPath:path withDestinationPath:notes error:NULL] : [UTF8Data(@"new") writeToFile:path atomically:YES]);
+
+        WSKWebUploader *server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+        server.allowedFileExtensions = @[@"jpg"];
+        server.allowHiddenItems = YES;
+        NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+        XCTAssertTrue([server startWithOptions:options error:NULL]);
+        NSString *host = [NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port];
+        NSString *listing = SendRawRequest(server.port, [NSString stringWithFormat:@"GET /list?path=%%2FPhotos%%2F HTTP/1.1\r\nHost: %@\r\n\r\n", host]);
+        XCTAssertEqual([listing containsString:other], !isLink, @"%@", listing);
+
+        NSString *reply = SendRawRequest(server.port, [NSString stringWithFormat:@"POST /delete HTTP/1.1\r\nHost: %@\r\nOrigin: http://%@\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %lu\r\n\r\n%@", host, host, (unsigned long)seen.length, seen]);
+        XCTAssertTrue(ReplyHasStatus(reply, isLink ? 200 : 409), @"%@: %@", other, reply);
+        XCTAssertEqual([fm fileExistsAtPath:folder], !isLink);
+        [server stop];
+    }
+    XCTAssertTrue([fm fileExistsAtPath:notes]);
+    [fm removeItemAtPath:dir error:NULL];
+}
+
 // Versions before 4.0 told browsers to keep the scripts for an hour, so for that long a new page can
 // be paired with an old script unless every script and style sheet has an address of its own.
 - (void)testPageNeverSharesAssetAddressesWithAnOlderVersion {

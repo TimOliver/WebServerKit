@@ -293,6 +293,11 @@ xcodebuild -project WebServerKit.xcodeproj -scheme "WebServerKit (tvOS)" -config
   already open, `requiresDeletionConfirmation` answers 409 to a `/delete` without `confirmed=1`, in
   a reason phrase because that is all an old page shows. It is opt-in because `/delete` is also
   called by clients that were never a page.
+- A deletion covers what its prompt was about, not whatever is there by the time it's confirmed. The
+  page sends the file's `size`, or the folder's `contents` as JSON (`["name/size"]`), and the server
+  answers 409 if anything was added or replaced since. `-_itemAtPath:isDirectory:matchesPrompt:` must
+  agree with `/list` about what is listed, or a folder they disagree on can never be deleted. It
+  doesn't see changes inside a sub-folder, or another file with the same name and size.
 - Keep-alive is opt-in (`WSKOption_ConnectionKeepAliveTimeout`, default 0) and restricted to
   requests carrying NO body framing — structural anti-smuggling (a connection that never
   reads a body cannot be desynchronized), not "we parse carefully". Eligibility reads the
