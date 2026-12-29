@@ -93,6 +93,43 @@ NS_ASSUME_NONNULL_END
 #endif
 @end
 
+// A version for the page's scripts and style sheets, which changes whenever any of them do.
+//
+// The page puts it in their addresses. Versions before 4.0 let browsers keep those files for an hour
+// without asking again, so after an update a new page could run an old script, including the one that
+// deleted on a single click. Derived from the contents, so a release cannot forget to change it.
+static NSString *_AssetVersion(NSBundle *siteBundle) {
+    static NSString *version;
+    static dispatch_once_t onceToken;
+
+    dispatch_once(&onceToken, ^{
+        CC_SHA256_CTX context;
+        CC_SHA256_Init(&context);
+
+        for (NSString *const directory in @[@"css", @"js"]) {
+            NSString *const path = [(NSString *)siteBundle.resourcePath stringByAppendingPathComponent:directory];
+            NSArray<NSString *> *const names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:path error:NULL];
+
+            for (NSString *const name in [names sortedArrayUsingSelector:@selector(compare:)]) {
+                NSData *const data = [NSData dataWithContentsOfFile:[path stringByAppendingPathComponent:name]];
+                CC_SHA256_Update(&context, data.bytes, (CC_LONG)data.length);
+            }
+        }
+
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &context);
+        NSMutableString *const string = [NSMutableString string];
+
+        for (NSUInteger i = 0; i < 8; i++) {
+            [string appendFormat:@"%02x", digest[i]];
+        }
+
+        version = [string copy];
+    });
+
+    return version;
+}
+
 // Render `string` as a complete JavaScript string literal, quotes included.
 //
 // -initWithHTMLTemplate:variables: substitutes raw text, and index.html places the
@@ -382,6 +419,7 @@ static const NSTimeInterval kChangeCoalescingMaxDelay = 1.0;
                 [WSKDataResponse responseWithHTMLTemplate:(NSString *)[siteBundle pathForResource:@"index" ofType:@"html"]
                                                 variables:@{
                                                     @"device": _JavaScriptStringLiteral(device),  // Substituted into a JS string literal, which supplies its own quotes.
+                                                    @"assets": _AssetVersion(siteBundle),
                                                     @"title": title ? title : @"",
                                                     @"header": header ? header : @"",
                                                     @"prologue": prologue ? prologue : @"",
@@ -1879,6 +1917,15 @@ static BOOL _MimeTypeIsInertMedia(NSString *mimeType) {
     }
 
     NSString *const relativePath = request.arguments[@"path"];
+
+    // The prompt lives in the page, and a browser can still be running a page from before there was
+    // one, so this is the only place that can tell whether anybody was asked.
+    if (self.requiresDeletionConfirmation && ![request.arguments[@"confirmed"] isEqualToString:@"1"]) {
+        WSKResponse *const refusal = [WSKErrorResponse responseWithClientError:kWSKHTTPStatusCode_Conflict message:@"Deleting \"%@\" was not confirmed. Reload the page and try again.", relativePath];
+        // No version of the page shows the message itself.
+        refusal.reasonPhrase = @"Reload this page, then try again";
+        return refusal;
+    }
 
     if (WSKPathContainsNULByte(relativePath)) {
         // Refuse rather than let WSKNormalizePath truncate and act on the prefix: the request

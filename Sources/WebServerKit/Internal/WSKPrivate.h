@@ -312,6 +312,8 @@ extern NSString *WSKStringFromSockAddr(const struct sockaddr *addr, BOOL include
 @interface WSKResponse ()
 // Only a complete successful body transfer, including an entire requested range.
 @property (nonatomic, copy, nullable) dispatch_block_t bodyDidFinish;
+// Sent instead of the status code's usual phrase.
+@property (nonatomic, copy, nullable) NSString *reasonPhrase;
 @property (nonatomic, readonly) NSDictionary<NSString *, NSString *> *additionalHeaders;
 @property (nonatomic, readonly) BOOL usesChunkedTransferEncoding;
 - (BOOL)isPartialContent;

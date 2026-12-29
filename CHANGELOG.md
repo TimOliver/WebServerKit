@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- `requiresDeletionConfirmation` on `WSKWebUploader`, which refuses any deletion that doesn't say it was confirmed. Turn it on if your app has ever shipped a version older than 4.0.1. A browser can still be showing the old page after your app is updated, and that page deletes on a single click.
+
+### Fixed
+- For up to an hour after an update from a version older than 4.0, browsers could run the old script in the new page. It deleted items without asking, and left Upload Files and Create Folder greyed out.
+
 ## 4.0.1 - 2026-12-28
 
 ### Changed

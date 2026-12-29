@@ -517,7 +517,8 @@ $(document).ready(function() {
     $.ajax({
       url: 'delete',
       type: 'POST',
-      data: {path: item.path},
+      // Only sent from here, so a server can refuse older pages, which never asked.
+      data: {path: item.path, confirmed: 1},
       dataType: 'json'
     }).fail(function(jqXHR, textStatus, errorThrown) {
       _showError("Failed deleting \"" + item.path + "\"", textStatus, errorThrown);

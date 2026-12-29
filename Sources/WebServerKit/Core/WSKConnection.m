@@ -439,9 +439,9 @@ static NSInteger _StatusForBodyError(NSError *error) {
     _bodyFailureStatus = _StatusForBodyError(error);
 }
 
-- (void)_initializeResponseHeadersWithStatusCode:(NSInteger)statusCode {
+- (void)_initializeResponseHeadersWithStatusCode:(NSInteger)statusCode reasonPhrase:(nullable NSString *)reasonPhrase {
     _statusCode = statusCode;
-    _responseMessage = CFHTTPMessageCreateResponse(kCFAllocatorDefault, statusCode, _ReasonPhraseForStatusCode(statusCode), kCFHTTPVersion1_1);
+    _responseMessage = CFHTTPMessageCreateResponse(kCFAllocatorDefault, statusCode, reasonPhrase ? (__bridge CFStringRef)reasonPhrase : _ReasonPhraseForStatusCode(statusCode), kCFHTTPVersion1_1);
     CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Connection"), CFSTR("Close"));
     CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Server"), (__bridge CFStringRef)_serverName);
     CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Date"), (__bridge CFStringRef)WSKFormatRFC822([NSDate date]));
@@ -1187,7 +1187,7 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
     }
 
     if (_response) {
-        [self _initializeResponseHeadersWithStatusCode:_response.statusCode];
+        [self _initializeResponseHeadersWithStatusCode:_response.statusCode reasonPhrase:_response.reasonPhrase];
 
         if (_response.lastModifiedDate) {
             CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Last-Modified"), (__bridge CFStringRef)WSKFormatRFC822((NSDate *)_response.lastModifiedDate));
@@ -1257,7 +1257,7 @@ static BOOL _StatusDelimitsItself(NSInteger statusCode) {
             CFHTTPMessageSetHeaderFieldValue(self->_responseMessage, (__bridge CFStringRef)key, (__bridge CFStringRef)obj);
         }];
 
-        // Decided here rather than in -_initializeResponseHeadersWithStatusCode:, which sets
+        // Decided here rather than in -_initializeResponseHeadersWithStatusCode:reasonPhrase:, which sets
         // "Close" unconditionally. That default is what makes every abort, every refusal and every
         // path that does not reach this point close the connection by construction rather than by
         // remembering to.
@@ -3147,7 +3147,7 @@ static inline BOOL _CompareResources(NSString *responseETag, NSString *requestET
     WSK_DCHECK(_responseMessage == NULL);
     WSK_DCHECK((statusCode >= 400) && (statusCode < 600));
     _requestReceived = YES;  // Reading is over either way; only the error response remains
-    [self _initializeResponseHeadersWithStatusCode:statusCode];
+    [self _initializeResponseHeadersWithStatusCode:statusCode reasonPhrase:nil];
     if (statusCode == kWSKHTTPStatusCode_ServiceUnavailable) {
         CFHTTPMessageSetHeaderFieldValue(_responseMessage, CFSTR("Retry-After"), CFSTR("1"));
     }

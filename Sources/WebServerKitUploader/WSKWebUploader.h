@@ -109,6 +109,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) BOOL allowHiddenItems;
 
 /**
+ *  Sets if "/delete" is refused unless the request also sends "confirmed=1".
+ *  The bundled page sends it once its delete prompt has been answered.
+ *
+ *  Turn this on if your app has ever shipped a version older than 4.0.1. Those
+ *  pages delete on a single click, and a browser can still have one open, or
+ *  still have its script cached, after the app has been updated.
+ *
+ *  The default value is NO, so that other clients can keep deleting without it.
+ */
+@property (atomic) BOOL requiresDeletionConfirmation;
+
+/**
  *  Sets if Server-Sent Events (SSE) are enabled for live browser updates
  *  when files change on the device.
  *

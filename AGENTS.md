@@ -286,6 +286,13 @@ xcodebuild -project WebServerKit.xcodeproj -scheme "WebServerKit (tvOS)" -config
   script; that exclusion is why it's an allow-list, not "anything image/*"). Both share one
   resolution walk.
 - `fileCacheControlMaxAge` is opt-in, default 0 = `no-cache` (revalidate, not no-store).
+- The uploader's page outlives the app that served it. A tab left open keeps its old script, and
+  versions before 4.0 let browsers cache scripts for an hour, so after an update the prompt in
+  `index.js` may never run. Every script and style address ends in `?%assets%` (a hash of their
+  contents, see `_AssetVersion`), so a new page never runs an old script. For a page that was
+  already open, `requiresDeletionConfirmation` answers 409 to a `/delete` without `confirmed=1`, in
+  a reason phrase because that is all an old page shows. It is opt-in because `/delete` is also
+  called by clients that were never a page.
 - Keep-alive is opt-in (`WSKOption_ConnectionKeepAliveTimeout`, default 0) and restricted to
   requests carrying NO body framing — structural anti-smuggling (a connection that never
   reads a body cannot be desynchronized), not "we parse carefully". Eligibility reads the

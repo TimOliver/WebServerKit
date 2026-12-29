@@ -2344,6 +2344,88 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
     [fm removeItemAtPath:dir error:NULL];
 }
 
+// A page from before 4.0.1 deletes on one click, and a browser can still be showing it after the
+// app has been updated. Only the server can stop that page, so it must be able to insist on
+// something the old script never sends.
+- (void)testDeletionsCanRequireConfirmation {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = MakeTempDirectory();
+    NSString *folder = [dir stringByAppendingPathComponent:@"Batman"];
+    NSString *file = [folder stringByAppendingPathComponent:@"Issue 1.cbz"];
+    XCTAssertTrue([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL]);
+    XCTAssertTrue([UTF8Data(@"comic") writeToFile:file atomically:YES]);
+
+    WSKWebUploader *server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    server.requiresDeletionConfirmation = YES;
+    NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *host = [NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port];
+
+    NSString * (^post)(NSString *) = ^(NSString *body) {
+        return SendRawRequest(server.port, [NSString stringWithFormat:@"POST /delete HTTP/1.1\r\nHost: %@\r\nOrigin: http://%@\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %lu\r\n\r\n%@", host, host, (unsigned long)body.length, body]);
+    };
+
+    // Exactly what the old script sends, and near misses that are not a confirmation either.
+    for (NSString *body in @[@"path=%2FBatman%2F", @"path=%2FBatman%2F&confirmed=", @"path=%2FBatman%2F&confirmed=0"]) {
+        NSString *reply = post(body);
+        XCTAssertTrue(ReplyHasStatus(reply, 409), @"\"%@\" should be refused: %@", body, reply);
+        // The only part of the reply that the page shows, in every version.
+        XCTAssertTrue([reply hasPrefix:@"HTTP/1.1 409 Reload this page"], @"%@", reply);
+        XCTAssertTrue([fm fileExistsAtPath:file], @"\"%@\" deleted the folder", body);
+    }
+
+    NSString *confirmed = post(@"path=%2FBatman%2F&confirmed=1");
+    XCTAssertTrue(ReplyHasStatus(confirmed, 200), @"%@", confirmed);
+    XCTAssertFalse([fm fileExistsAtPath:folder], @"a confirmed delete did nothing");
+
+    // Without this from the page, nobody could delete anything.
+    NSString *script = SendRawRequest(server.port, [NSString stringWithFormat:@"GET /js/index.js HTTP/1.1\r\nHost: %@\r\n\r\n", host]);
+    XCTAssertTrue([script containsString:@"confirmed: 1"]);
+
+    // Off by default, so clients written against 4.0 keep working.
+    server.requiresDeletionConfirmation = NO;
+    XCTAssertTrue([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL]);
+    NSString *unconfirmed = post(@"path=%2FBatman");
+    XCTAssertTrue(ReplyHasStatus(unconfirmed, 200), @"%@", unconfirmed);
+    XCTAssertFalse([fm fileExistsAtPath:folder]);
+
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
+// Versions before 4.0 told browsers to keep the scripts for an hour, so for that long a new page can
+// be paired with an old script unless every script and style sheet has an address of its own.
+- (void)testPageNeverSharesAssetAddressesWithAnOlderVersion {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = MakeTempDirectory();
+
+    WSKWebUploader *server = [[WSKWebUploader alloc] initWithUploadDirectory:dir];
+    NSDictionary *options = @{WSKOption_Port: @0, WSKOption_BindToLocalhost: @YES};
+    XCTAssertTrue([server startWithOptions:options error:NULL]);
+    NSString *host = [NSString stringWithFormat:@"localhost:%lu", (unsigned long)server.port];
+
+    NSString *page = SendRawRequest(server.port, [NSString stringWithFormat:@"GET / HTTP/1.1\r\nHost: %@\r\n\r\n", host]);
+    NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"(?:src|href)=\"((?:css|js)/[^\"]+)\"" options:0 error:NULL];
+    NSArray<NSTextCheckingResult *> *matches = [pattern matchesInString:page options:0 range:NSMakeRange(0, page.length)];
+    XCTAssertGreaterThan(matches.count, 10u, @"%@", page);
+    NSMutableSet<NSString *> *versions = [NSMutableSet set];
+
+    for (NSTextCheckingResult *match in matches) {
+        NSString *address = [page substringWithRange:[match rangeAtIndex:1]];
+        NSArray<NSString *> *parts = [address componentsSeparatedByString:@"?"];
+        XCTAssertEqual(parts.count, 2u, @"\"%@\" is the address older versions used", address);
+        [versions addObject:(NSString *)parts.lastObject];
+        NSString *reply = SendRawRequest(server.port, [NSString stringWithFormat:@"HEAD /%@ HTTP/1.1\r\nHost: %@\r\n\r\n", address, host]);
+        XCTAssertTrue([reply hasPrefix:@"HTTP/1.1 200"], @"\"%@\" is not served: %@", address, reply);
+    }
+
+    XCTAssertEqual(versions.count, 1u, @"%@", versions);
+    XCTAssertFalse([page containsString:@"%assets%"], @"the page was sent without its version filled in");
+
+    [server stop];
+    [fm removeItemAtPath:dir error:NULL];
+}
+
 - (void)testUploaderRejectsOriginAndKnownLimitsBeforeContinue {
     NSFileManager *const fm = NSFileManager.defaultManager;
     NSString *const root = MakeTempDirectory();
