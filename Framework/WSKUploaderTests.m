@@ -2980,7 +2980,22 @@ static NSString *WSKUploadCanonicalTempDirectory(void) {
         });
     }
 
+    NSUInteger (^completed)(void) = ^{
+        [lock lock];
+        NSUInteger const value = listings;
+        [lock unlock];
+        return value;
+    };
+
     [NSThread sleepForTimeInterval:3.0];
+
+    // How many listings fit into that depends on the machine, and a busy CI runner has managed only 52.
+    // The number is what makes this test worth running, not the speed, so a slow machine gets longer.
+    NSDate *const deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
+    while (completed() <= 100 && deadline.timeIntervalSinceNow > 0) {
+        [NSThread sleepForTimeInterval:0.1];
+    }
+
     [lock lock];
     finished = YES;
     [lock unlock];
